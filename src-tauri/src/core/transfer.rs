@@ -12,7 +12,7 @@ use std::{
 
 use data_encoding::HEXUPPER;
 use futures_util::StreamExt;
-use iroh::endpoint::Connection;
+use iroh::{endpoint::Connection, Endpoint};
 use rayon::prelude::*;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -44,9 +44,9 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(3);
 const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const LARGE_FILE_THRESHOLD: u64 = 32 * 1024 * 1024;
 const FOUR_STREAM_THRESHOLD: u64 = 64 * 1024 * 1024;
-const MAX_REORDER_CHUNKS: u64 = 32;
-const SEGMENT_CHUNKS_MEDIUM: u64 = 4;
-const SEGMENT_CHUNKS_HUGE: u64 = 8;
+const MAX_REORDER_CHUNKS: u64 = 64;
+const SEGMENT_CHUNKS_MEDIUM: u64 = 16;
+const SEGMENT_CHUNKS_HUGE: u64 = 16;
 
 /// Dynamic I/O concurrency: `2 * CPU cores` clamped to `8..=16`.
 pub fn io_worker_concurrency() -> usize {
@@ -389,28 +389,50 @@ impl ProgressReporter {
         }
         let elapsed = now.duration_since(self.last_time).as_secs_f64().max(0.001);
         let next_bytes = bytes_done.max(self.peak_bytes).min(self.total_bytes);
-        let instant = next_bytes.saturating_sub(self.last_bytes) as f64 / elapsed;
-        let raw_speed = if state != STATE_ACTIVE {
-            0.0
-        } else if self.speed <= 0.0 {
-            instant
-        } else {
-            self.speed * 0.65 + instant * 0.35
-        };
 
-        let (clamped_bytes, file_percent, speed_bps) = sanitize_progress(
-            next_bytes,
-            self.peak_bytes,
-            self.total_bytes,
-            file_done,
-            self.file_size,
-            raw_speed,
-        );
+        let (clamped_bytes, file_percent, speed_bps) = if state != STATE_ACTIVE {
+            let sanitized = sanitize_progress(
+                next_bytes,
+                self.peak_bytes,
+                self.total_bytes,
+                file_done,
+                self.file_size,
+                0.0,
+            );
+            self.last_time = now;
+            self.last_bytes = sanitized.0;
+            sanitized
+        } else if elapsed >= 0.12 || (self.speed <= 0.0 && next_bytes > self.last_bytes) {
+            let instant = next_bytes.saturating_sub(self.last_bytes) as f64 / elapsed;
+            let raw_speed = if self.speed <= 0.0 {
+                instant
+            } else {
+                self.speed * 0.65 + instant * 0.35
+            };
+            let sanitized = sanitize_progress(
+                next_bytes,
+                self.peak_bytes,
+                self.total_bytes,
+                file_done,
+                self.file_size,
+                raw_speed,
+            );
+            self.last_time = now;
+            self.last_bytes = sanitized.0;
+            sanitized
+        } else {
+            sanitize_progress(
+                next_bytes,
+                self.peak_bytes,
+                self.total_bytes,
+                file_done,
+                self.file_size,
+                self.speed,
+            )
+        };
         self.peak_bytes = clamped_bytes;
         self.speed = speed_bps;
-        self.last_time = now;
         self.last_emit = now;
-        self.last_bytes = clamped_bytes;
 
         let mode = if state == STATE_RECONNECTING {
             ConnectionMode::Reconnecting
@@ -420,11 +442,16 @@ impl ProgressReporter {
                 .map(net_tune::classify_connection_mode)
                 .unwrap_or(ConnectionMode::Direct)
         };
+        let emitted_index = if self.total_files <= 1 {
+            1
+        } else {
+            self.completed_files.max(1).min(self.total_files)
+        };
 
         self.engine.emit_progress(ProgressEvent {
             transfer_id: self.transfer_id.clone(),
             current_file: self.current_file.clone(),
-            file_index: self.file_index,
+            file_index: emitted_index,
             total_files: self.total_files,
             file_percent,
             bytes_done: clamped_bytes,
@@ -460,6 +487,7 @@ pub async fn run_receive(
     lan_only: bool,
     custom_relay_url: Option<String>,
     zero_trace: bool,
+    mut initial_conn: Option<(Endpoint, Connection)>,
     token: CancellationToken,
     stop_reason: Arc<AtomicU8>,
 ) {
@@ -467,6 +495,7 @@ pub async fn run_receive(
     let total_bytes: u64 = items.iter().fold(0u64, |acc, item| acc.saturating_add(item.size));
     let total_files = items.len();
     let items_state = Arc::new(Mutex::new(items));
+    let emitted_ready = Arc::new(Mutex::new(HashSet::<usize>::with_capacity(total_files)));
 
     let reporter = Arc::new(Mutex::new(ProgressReporter::new(
         engine.clone(),
@@ -499,8 +528,14 @@ pub async fn run_receive(
             custom_relay_url.as_deref(),
             zero_trace,
             attempt > 0,
+            if attempt == 0 {
+                initial_conn.take()
+            } else {
+                None
+            },
             &token,
             &reporter,
+            &emitted_ready,
         )
         .await;
 
@@ -513,12 +548,18 @@ pub async fn run_receive(
                 final_outcome = Err(TossError::Canceled);
                 break;
             }
-            Err(err) if err.is_transient_network() && !token.is_cancelled() => {
-                if attempt >= backoffs.len() {
-                    final_outcome = Err(err);
-                    break;
-                }
-                let delay_secs = backoffs[attempt];
+            // Paused or canceled while an attempt was failing (e.g. during reconnect):
+            // honour the user's stop instead of surfacing the network error.
+            Err(_) if token.is_cancelled() => {
+                final_outcome = Err(TossError::Canceled);
+                break;
+            }
+            Err(err) if err.is_transient_network() => {
+                // Keep waiting for the sender instead of giving up: when they reopen Toss
+                // their share comes back under the same ticket and the download continues
+                // from the last verified chunk. The user can still pause or cancel.
+                tracing::info!("receive attempt {attempt} failed, retrying: {err}");
+                let delay_secs = backoffs[attempt.min(backoffs.len() - 1)];
                 attempt += 1;
                 if let Ok(mut rep) = reporter.lock() {
                     rep.set_connection(None);
@@ -620,37 +661,52 @@ async fn receive_attempt(
     custom_relay_url: Option<&str>,
     zero_trace: bool,
     is_reconnect: bool,
+    initial_conn: Option<(Endpoint, Connection)>,
     token: &CancellationToken,
     reporter: &Arc<Mutex<ProgressReporter>>,
+    emitted_ready: &Arc<Mutex<HashSet<usize>>>,
 ) -> TossResult<()> {
     if token.is_cancelled() {
+        if let Some((ep, conn)) = initial_conn {
+            conn.close(0u32.into(), b"canceled");
+            let _ = tokio::time::timeout(Duration::from_millis(300), ep.close()).await;
+        }
         return Err(TossError::Canceled);
     }
 
-    let endpoint = net_tune::bind_ephemeral_endpoint(
-        lan_only,
-        custom_relay_url,
-        engine.force_local_test,
-        Vec::new(),
-    )
-    .await?;
+    let (endpoint, connection) = if let Some((ep, conn)) = initial_conn {
+        (ep, conn)
+    } else {
+        let endpoint = net_tune::bind_ephemeral_endpoint(
+            lan_only,
+            custom_relay_url,
+            engine.force_local_test,
+            Vec::new(),
+        )
+        .await?;
 
-    let conn_res = session::connect_to_peer(
-        &endpoint,
-        ticket,
-        lan_only,
-        engine.force_local_test,
-        is_reconnect,
-    )
-    .await;
+        let conn_res = session::connect_to_peer(
+            &endpoint,
+            ticket,
+            lan_only,
+            engine.force_local_test,
+            is_reconnect,
+        )
+        .await;
 
-    let connection = match conn_res {
-        Ok(conn) => conn,
-        Err(err) => {
-            let _ = tokio::time::timeout(Duration::from_millis(300), endpoint.close()).await;
-            return Err(err);
-        }
+        let connection = match conn_res {
+            Ok(conn) => conn,
+            Err(err) => {
+                let _ = tokio::time::timeout(Duration::from_millis(300), endpoint.close()).await;
+                return Err(err);
+            }
+        };
+        (endpoint, connection)
     };
+
+    if !lan_only && !engine.force_local_test {
+        let _ = net_tune::wait_for_direct_path(&connection, Duration::from_secs(2), token).await;
+    }
 
     if let Ok(mut rep) = reporter.lock() {
         rep.set_connection(Some(connection.clone()));
@@ -667,6 +723,7 @@ async fn receive_attempt(
         zero_trace,
         token,
         reporter,
+        emitted_ready,
     )
     .await;
 
@@ -689,6 +746,7 @@ async fn receive_attempt(
         let _ = tokio::time::timeout(Duration::from_secs(4), confirm_fut).await;
     }
 
+    connection.close(0u32.into(), b"done");
     let _ = tokio::time::timeout(Duration::from_millis(400), endpoint.close()).await;
     transfer_res
 }
@@ -831,6 +889,7 @@ async fn receive_connected(
     zero_trace: bool,
     token: &CancellationToken,
     reporter: &Arc<Mutex<ProgressReporter>>,
+    emitted_ready: &Arc<Mutex<HashSet<usize>>>,
 ) -> TossResult<()> {
     let snapshot: Vec<ItemRow> = {
         let guard = match items_state.lock() {
@@ -1172,7 +1231,7 @@ async fn receive_connected(
                             slot.part_path.clear();
                         }
                     }
-                    finish_item(engine, transfer_id, item, index, &path);
+                    finish_item(engine, transfer_id, item, index, &path, emitted_ready);
                 }
             }
             p @ PreparedItem::NeedTransfer { .. } => {
@@ -1234,8 +1293,14 @@ async fn receive_connected(
         engine.db.set_items_status(transfer_id, IT_DOWNLOADING)?;
     }
 
-    if !tiny_queue.is_empty() {
-        transfer_tiny_files_packed(
+    let has_bulk = !large_queue.is_empty() || !medium_queue.is_empty();
+    let phase_token = token.child_token();
+
+    let tiny_fut = async {
+        if tiny_queue.is_empty() {
+            return Ok(());
+        }
+        let res = transfer_tiny_files_packed(
             engine,
             transfer_id,
             connection,
@@ -1245,85 +1310,106 @@ async fn receive_connected(
             items_state,
             &reserved,
             zero_trace,
-            token,
+            has_bulk,
+            &phase_token,
             reporter,
             &bytes_done_atomic,
             &completed_atomic,
+            emitted_ready,
         )
-        .await?;
-    }
+        .await;
+        if res.is_err() {
+            phase_token.cancel();
+        }
+        res
+    };
 
-    if !medium_queue.is_empty() {
-        let medium_concurrency = io_worker_concurrency().clamp(8, 12);
-        let results: Vec<TossResult<()>> =
-            futures_util::stream::iter(medium_queue.into_iter().map(|prep| {
-                let engine = engine.clone();
-                let transfer_id = transfer_id.to_string();
-                let connection = connection.clone();
-                let ticket = ticket.clone();
-                let crypto = crypto.cloned();
-                let items_state = items_state.clone();
-                let reserved = reserved.clone();
-                let token = token.clone();
-                let reporter = reporter.clone();
-                let bytes_done_atomic = bytes_done_atomic.clone();
-                let completed_atomic = completed_atomic.clone();
-                async move {
-                    download_prepared_item(
-                        &engine,
-                        &transfer_id,
-                        &connection,
-                        &ticket,
-                        crypto.as_ref(),
-                        prep,
-                        &items_state,
-                        &reserved,
-                        zero_trace,
-                        &token,
-                        &reporter,
-                        &bytes_done_atomic,
-                        &completed_atomic,
-                        1,
-                    )
-                    .await
+    let bulk_fut = async {
+        let res: TossResult<()> = async {
+            for prep in large_queue {
+                if phase_token.is_cancelled() {
+                    return Err(TossError::Canceled);
                 }
-            }))
-            .buffer_unordered(medium_concurrency)
-            .collect()
-            .await;
+                let file_size = match &prep {
+                    PreparedItem::NeedTransfer { item, .. } => item.size,
+                    PreparedItem::AlreadyDone { .. } => 0,
+                };
+                let streams = if file_size >= FOUR_STREAM_THRESHOLD { 4 } else { 2 };
+                download_prepared_item(
+                    engine,
+                    transfer_id,
+                    connection,
+                    ticket,
+                    crypto,
+                    prep,
+                    items_state,
+                    &reserved,
+                    zero_trace,
+                    &phase_token,
+                    reporter,
+                    &bytes_done_atomic,
+                    &completed_atomic,
+                    streams,
+                    emitted_ready,
+                )
+                .await?;
+            }
 
-        for r in results {
-            r?;
-        }
-    }
+            if !medium_queue.is_empty() {
+                let medium_concurrency = io_worker_concurrency().clamp(8, 12);
+                let results: Vec<TossResult<()>> =
+                    futures_util::stream::iter(medium_queue.into_iter().map(|prep| {
+                        let engine = engine.clone();
+                        let transfer_id = transfer_id.to_string();
+                        let connection = connection.clone();
+                        let ticket = ticket.clone();
+                        let crypto = crypto.cloned();
+                        let items_state = items_state.clone();
+                        let reserved = reserved.clone();
+                        let token = phase_token.clone();
+                        let reporter = reporter.clone();
+                        let bytes_done_atomic = bytes_done_atomic.clone();
+                        let completed_atomic = completed_atomic.clone();
+                        let emitted_ready = emitted_ready.clone();
+                        async move {
+                            download_prepared_item(
+                                &engine,
+                                &transfer_id,
+                                &connection,
+                                &ticket,
+                                crypto.as_ref(),
+                                prep,
+                                &items_state,
+                                &reserved,
+                                zero_trace,
+                                &token,
+                                &reporter,
+                                &bytes_done_atomic,
+                                &completed_atomic,
+                                1,
+                                &emitted_ready,
+                            )
+                            .await
+                        }
+                    }))
+                    .buffer_unordered(medium_concurrency)
+                    .collect()
+                    .await;
 
-    for prep in large_queue {
-        if token.is_cancelled() {
-            return Err(TossError::Canceled);
+                for r in results {
+                    r?;
+                }
+            }
+            Ok(())
         }
-        let file_size = match &prep {
-            PreparedItem::NeedTransfer { item, .. } => item.size,
-            PreparedItem::AlreadyDone { .. } => 0,
-        };
-        let streams = if file_size >= FOUR_STREAM_THRESHOLD { 4 } else { 2 };
-        download_prepared_item(
-            engine,
-            transfer_id,
-            connection,
-            ticket,
-            crypto,
-            prep,
-            items_state,
-            &reserved,
-            zero_trace,
-            token,
-            reporter,
-            &bytes_done_atomic,
-            &completed_atomic,
-            streams,
-        )
-        .await?;
-    }
+        .await;
+        if res.is_err() {
+            phase_token.cancel();
+        }
+        res
+    };
+
+    tokio::try_join!(tiny_fut, bulk_fut)?;
 
     Ok(())
 }
@@ -1337,21 +1423,15 @@ async fn transfer_tiny_files_packed(
     crypto: Option<&SessionCrypto>,
     tiny_items: Vec<PreparedItem>,
     items_state: &Arc<Mutex<Vec<ItemRow>>>,
-    reserved: &Arc<Mutex<HashSet<PathBuf>>>,
+    _reserved: &Arc<Mutex<HashSet<PathBuf>>>,
     zero_trace: bool,
+    has_bulk: bool,
     token: &CancellationToken,
     reporter: &Arc<Mutex<ProgressReporter>>,
     bytes_done_atomic: &Arc<AtomicU64>,
     completed_atomic: &Arc<AtomicU64>,
+    emitted_ready: &Arc<Mutex<HashSet<usize>>>,
 ) -> TossResult<()> {
-    struct TinyEntry {
-        index: usize,
-        wire_file_index: u32,
-        item: Box<ItemRow>,
-        part_path: PathBuf,
-        final_dest: PathBuf,
-    }
-
     let mut batches: Vec<Vec<TinyEntry>> = Vec::new();
     let mut cur_batch: Vec<TinyEntry> = Vec::new();
     let mut cur_bytes = 0u64;
@@ -1361,7 +1441,6 @@ async fn transfer_tiny_files_packed(
             index,
             wire_file_index,
             item,
-            part_path,
             final_dest,
             ..
         } = entry
@@ -1381,7 +1460,6 @@ async fn transfer_tiny_files_packed(
             index,
             wire_file_index,
             item,
-            part_path,
             final_dest,
         });
     }
@@ -1392,32 +1470,198 @@ async fn transfer_tiny_files_packed(
         return Ok(());
     }
 
-    let stream_count = io_worker_concurrency().clamp(8, 12).min(batches.len());
-    let disk_sem = Arc::new(tokio::sync::Semaphore::new(io_worker_concurrency()));
+    let is_relay = net_tune::classify_connection_mode(connection).is_relay();
+    let stream_count = if is_relay {
+        2.min(batches.len())
+    } else if has_bulk {
+        // Large files run alongside on their own streams; keep enough tiny-file streams
+        // that per-file open/create latency on either side does not cap throughput.
+        8.min(batches.len())
+    } else {
+        io_worker_concurrency().clamp(6, 10).min(batches.len())
+    };
+    let disk_worker_count = io_worker_concurrency();
     let tiny_pool = BufferPool::new(
         TINY_FILE_THRESHOLD as usize,
-        io_worker_concurrency().saturating_mul(2),
+        io_worker_concurrency().saturating_mul(6).max(64),
     );
+
+    let (db_tx, db_rx) = std::sync::mpsc::channel::<Vec<(String, String, u64, String)>>();
+    let db_handle = if !zero_trace {
+        let db = engine.db.clone();
+        let tid = transfer_id.to_string();
+        Some(tokio::task::spawn_blocking(move || -> TossResult<()> {
+            let mut pending = Vec::with_capacity(512);
+            while let Ok(rows) = db_rx.recv() {
+                pending.extend(rows);
+                if pending.len() >= 512 {
+                    if let Err(err) = db.mark_items_completed_batch(&tid, &pending) {
+                        tracing::warn!("batch mark completed failed: {err}");
+                    }
+                    pending.clear();
+                }
+            }
+            if !pending.is_empty() {
+                if let Err(err) = db.mark_items_completed_batch(&tid, &pending) {
+                    tracing::warn!("final batch mark completed failed: {err}");
+                }
+            }
+            Ok(())
+        }))
+    } else {
+        drop(db_rx);
+        None
+    };
+
+    let work_sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let work_queue = Arc::new(SharedTinyWork {
+        state: Mutex::new((VecDeque::with_capacity(64), false)),
+        cv: std::sync::Condvar::new(),
+    });
+
+    let mut disk_handles = Vec::with_capacity(disk_worker_count);
+    for _ in 0..disk_worker_count {
+        let work_q = work_queue.clone();
+        let engine_cl = engine.clone();
+        let tid_cl = transfer_id.to_string();
+        let items_state_cl = items_state.clone();
+        let reporter_cl = reporter.clone();
+        let bytes_cl = bytes_done_atomic.clone();
+        let completed_cl = completed_atomic.clone();
+        let emitted_ready_cl = emitted_ready.clone();
+        let db_tx_cl = db_tx.clone();
+        let worker_token = token.clone();
+
+        disk_handles.push(tokio::task::spawn_blocking(move || -> TossResult<()> {
+            loop {
+                let (sub_batch, _permit) = {
+                    let mut guard = match work_q.state.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    loop {
+                        if worker_token.is_cancelled() {
+                            return Err(TossError::Canceled);
+                        }
+                        if let Some(item) = guard.0.pop_front() {
+                            break item;
+                        }
+                        if guard.1 {
+                            return Ok(());
+                        }
+                        guard = match work_q.cv.wait(guard) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                };
+
+                let step_res: TossResult<()> = (|| {
+                    let count = sub_batch.len();
+                    let mut sub_bytes = 0u64;
+                    let mut state_updates = Vec::with_capacity(count);
+                    let mut ready_events = Vec::with_capacity(count);
+                    let mut db_rows = Vec::with_capacity(count);
+                    let mut last_name = String::new();
+                    let mut last_idx = 0usize;
+                    let mut last_size = 0u64;
+
+                    for entry in sub_batch {
+                        if worker_token.is_cancelled() {
+                            return Err(TossError::Canceled);
+                        }
+                        let fs_final = to_fs_path(&entry.final_dest);
+                        {
+                            let mut f = File::create(&fs_final)?;
+                            if entry.len > 0 {
+                                f.write_all(&entry.buf[..entry.len])?;
+                            }
+                        }
+                        drop(entry.buf);
+                        write_motw(&entry.final_dest);
+
+                        let final_str = entry.final_dest.to_string_lossy().to_string();
+                        sub_bytes = sub_bytes.saturating_add(entry.item.size);
+                        last_name.clone_from(&entry.item.file_name);
+                        last_idx = entry.index;
+                        last_size = entry.item.size;
+
+                        state_updates.push((
+                            entry.index,
+                            entry.item.size,
+                            final_str.clone(),
+                            entry.hash_hex.clone(),
+                        ));
+                        ready_events.push((entry.item, entry.index, entry.final_dest));
+                        if !zero_trace {
+                            db_rows.push((
+                                ready_events.last().expect("pushed").0.relative_path.clone(),
+                                final_str,
+                                last_size,
+                                entry.hash_hex,
+                            ));
+                        }
+                    }
+
+                    let completed =
+                        completed_cl.fetch_add(count as u64, Ordering::AcqRel) as usize + count;
+                    let total_done = bytes_cl
+                        .fetch_add(sub_bytes, Ordering::Relaxed)
+                        .saturating_add(sub_bytes);
+
+                    if let Ok(mut guard) = items_state_cl.lock() {
+                        for (idx, sz, final_str, hash_hex) in state_updates {
+                            if let Some(slot) = guard.get_mut(idx) {
+                                slot.status = IT_COMPLETED.to_string();
+                                slot.verified_bytes = sz;
+                                slot.final_path = final_str;
+                                slot.part_path.clear();
+                                slot.last_chunk_hash = hash_hex;
+                            }
+                        }
+                    }
+                    if let Ok(mut rep) = reporter_cl.lock() {
+                        rep.set_completed(completed);
+                        rep.set_file(last_name, last_idx, last_size);
+                        rep.tick(total_done, last_size, false, STATE_ACTIVE);
+                    }
+                    for (item, idx, dest) in ready_events {
+                        finish_item(&engine_cl, &tid_cl, &item, idx, &dest, &emitted_ready_cl);
+                    }
+                    if !zero_trace && !db_rows.is_empty() {
+                        let _ = db_tx_cl.send(db_rows);
+                    }
+                    Ok(())
+                })();
+
+                if let Err(err) = step_res {
+                    worker_token.cancel();
+                    work_q.cv.notify_all();
+                    return Err(err);
+                }
+            }
+        }));
+    }
+    drop(db_tx);
+
     let queue = Arc::new(Mutex::new(VecDeque::from(batches)));
     let auth_proof = crypto.map(SessionCrypto::auth_proof).unwrap_or([0u8; 32]);
     let crypto_arc = crypto.cloned().map(Arc::new);
 
+    const PIPELINE_DEPTH: usize = 2;
+    const SUB_BATCH_MAX_FILES: usize = 16;
+    const SUB_BATCH_MAX_BYTES: usize = 512 * 1024;
+
     let mut handles = Vec::with_capacity(stream_count);
     for _ in 0..stream_count {
-        let engine = engine.clone();
-        let transfer_id = transfer_id.to_string();
         let conn = connection.clone();
         let session_id = ticket.session_id;
         let crypto_cl = crypto_arc.clone();
         let queue = queue.clone();
-        let disk_sem = disk_sem.clone();
         let tiny_pool = tiny_pool.clone();
-        let items_state = items_state.clone();
-        let reserved = reserved.clone();
         let token = token.clone();
-        let reporter = reporter.clone();
-        let bytes_done_atomic = bytes_done_atomic.clone();
-        let completed_atomic = completed_atomic.clone();
+        let work_sem = work_sem.clone();
+        let work_queue = work_queue.clone();
 
         handles.push(tokio::spawn(async move {
             let (mut send, mut recv) = conn
@@ -1435,28 +1679,41 @@ async fn transfer_tiny_files_packed(
             }
 
             let mut recv_buf = vec![0u8; TINY_FILE_THRESHOLD as usize];
+            let mut in_flight: VecDeque<Vec<TinyEntry>> = VecDeque::with_capacity(PIPELINE_DEPTH);
 
-            loop {
-                if token.is_cancelled() {
-                    return Err(TossError::Canceled);
-                }
-                let batch = {
-                    let mut q = match queue.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    q.pop_front()
+            let pop_batch = |q: &Mutex<VecDeque<Vec<TinyEntry>>>| -> Option<Vec<TinyEntry>> {
+                let mut guard = match q.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
                 };
-                let Some(batch) = batch else {
+                guard.pop_front()
+            };
+
+            while in_flight.len() < PIPELINE_DEPTH {
+                let Some(batch) = pop_batch(&queue) else {
                     break;
                 };
-
                 let indices = PackedSmallBatch {
                     file_indices: batch.iter().map(|e| e.wire_file_index).collect(),
                 };
                 write_packed_batch_request(&mut send, &indices).await?;
+                in_flight.push_back(batch);
+            }
 
-                let mut disk_tasks = Vec::with_capacity(batch.len());
+            while let Some(batch) = in_flight.pop_front() {
+                if token.is_cancelled() {
+                    return Err(TossError::Canceled);
+                }
+                if let Some(next_batch) = pop_batch(&queue) {
+                    let indices = PackedSmallBatch {
+                        file_indices: next_batch.iter().map(|e| e.wire_file_index).collect(),
+                    };
+                    write_packed_batch_request(&mut send, &indices).await?;
+                    in_flight.push_back(next_batch);
+                }
+
+                let mut sub_batch = Vec::with_capacity(SUB_BATCH_MAX_FILES);
+                let mut sub_bytes = 0usize;
 
                 for expected in batch {
                     if token.is_cancelled() {
@@ -1476,8 +1733,7 @@ async fn transfer_tiny_files_packed(
                         )));
                     }
 
-                    let mut pbuf = tiny_pool.acquire();
-                    pbuf.set_len_exact(len);
+                    let mut pbuf = tiny_pool.acquire_len(len);
                     if len > 0 {
                         pbuf[..len].copy_from_slice(&recv_buf[..len]);
                     }
@@ -1497,80 +1753,25 @@ async fn transfer_tiny_files_packed(
                         HEXUPPER.encode(&actual)
                     };
 
-                    let permit = disk_sem
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| TossError::Canceled)?;
-                    let reserved_cl = reserved.clone();
-                    let engine_cl = engine.clone();
-                    let tid_cl = transfer_id.clone();
-                    let items_state_cl = items_state.clone();
-                    let reporter_cl = reporter.clone();
-                    let bytes_cl = bytes_done_atomic.clone();
-                    let completed_cl = completed_atomic.clone();
-                    let item = expected.item;
-                    let idx = expected.index;
-                    let part = expected.part_path;
-                    let final_dest = expected.final_dest;
+                    sub_bytes += len;
+                    sub_batch.push(VerifiedTinyFile {
+                        index: expected.index,
+                        item: expected.item,
+                        final_dest: expected.final_dest,
+                        len,
+                        buf: pbuf,
+                        hash_hex,
+                    });
 
-                    disk_tasks.push(tokio::task::spawn_blocking(
-                        move || -> TossResult<(String, String, u64, String)> {
-                            let _permit = permit;
-                            let fs_part = to_fs_path(&part);
-                            {
-                                let mut f = File::create(&fs_part)?;
-                                if len > 0 {
-                                    f.write_all(&pbuf[..len])?;
-                                }
-                                f.flush()?;
-                                drop(f);
-                            }
-                            drop(pbuf);
-
-                            let renamed =
-                                rename_part_no_clobber_sync(&part, &final_dest, &reserved_cl)?;
-                            write_motw(&renamed);
-
-                            let final_str = renamed.to_string_lossy().to_string();
-                            let completed =
-                                completed_cl.fetch_add(1, Ordering::AcqRel) as usize + 1;
-                            let total_done = bytes_cl
-                                .fetch_add(item.size, Ordering::Relaxed)
-                                .saturating_add(item.size);
-
-                            if let Ok(mut guard) = items_state_cl.lock() {
-                                if let Some(slot) = guard.get_mut(idx) {
-                                    slot.status = IT_COMPLETED.to_string();
-                                    slot.verified_bytes = item.size;
-                                    slot.final_path = final_str.clone();
-                                    slot.part_path.clear();
-                                    slot.last_chunk_hash = hash_hex.clone();
-                                }
-                            }
-                            if let Ok(mut rep) = reporter_cl.lock() {
-                                rep.set_completed(completed);
-                                rep.set_file(item.file_name.clone(), idx, item.size);
-                                rep.tick(total_done, item.size, false, STATE_ACTIVE);
-                            }
-                            finish_item(&engine_cl, &tid_cl, &item, idx, &renamed);
-                            Ok((item.relative_path, final_str, item.size, hash_hex))
-                        },
-                    ));
-                }
-
-                let mut db_completed = Vec::with_capacity(disk_tasks.len());
-                for task in disk_tasks {
-                    let row = task.await.map_err(TossError::engine)??;
-                    db_completed.push(row);
-                }
-                if !zero_trace && !db_completed.is_empty() {
-                    if let Err(err) = engine
-                        .db
-                        .mark_items_completed_batch(&transfer_id, &db_completed)
-                    {
-                        tracing::warn!("batch mark completed failed: {err}");
+                    if sub_batch.len() >= SUB_BATCH_MAX_FILES || sub_bytes >= SUB_BATCH_MAX_BYTES {
+                        let chunk = std::mem::take(&mut sub_batch);
+                        sub_bytes = 0;
+                        enqueue_tiny_work(&work_sem, &work_queue, chunk, &token).await?;
                     }
+                }
+
+                if !sub_batch.is_empty() {
+                    enqueue_tiny_work(&work_sem, &work_queue, sub_batch, &token).await?;
                 }
             }
 
@@ -1592,12 +1793,56 @@ async fn transfer_tiny_files_packed(
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 token.cancel();
+                work_queue.cv.notify_all();
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
             }
             Err(join_err) => {
                 token.cancel();
+                work_queue.cv.notify_all();
+                if first_err.is_none() {
+                    first_err = Some(TossError::engine(join_err));
+                }
+            }
+        }
+    }
+    {
+        let mut guard = match work_queue.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.1 = true;
+        work_queue.cv.notify_all();
+    }
+
+    for dh in disk_handles {
+        match dh.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                token.cancel();
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(join_err) => {
+                token.cancel();
+                if first_err.is_none() {
+                    first_err = Some(TossError::engine(join_err));
+                }
+            }
+        }
+    }
+
+    if let Some(dbh) = db_handle {
+        match dbh.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(join_err) => {
                 if first_err.is_none() {
                     first_err = Some(TossError::engine(join_err));
                 }
@@ -1701,6 +1946,51 @@ async fn verify_file_eof_with_peer(
     }
 }
 
+struct TinyEntry {
+    index: usize,
+    wire_file_index: u32,
+    item: Box<ItemRow>,
+    final_dest: PathBuf,
+}
+
+struct VerifiedTinyFile {
+    index: usize,
+    item: Box<ItemRow>,
+    final_dest: PathBuf,
+    len: usize,
+    buf: PooledBuf,
+    hash_hex: String,
+}
+
+struct SharedTinyWork {
+    state: Mutex<(
+        VecDeque<(Vec<VerifiedTinyFile>, tokio::sync::OwnedSemaphorePermit)>,
+        bool,
+    )>,
+    cv: std::sync::Condvar,
+}
+
+async fn enqueue_tiny_work(
+    work_sem: &Arc<tokio::sync::Semaphore>,
+    work_queue: &Arc<SharedTinyWork>,
+    chunk: Vec<VerifiedTinyFile>,
+    token: &CancellationToken,
+) -> TossResult<()> {
+    let permit = tokio::select! {
+        _ = token.cancelled() => return Err(TossError::Canceled),
+        res = work_sem.clone().acquire_owned() => {
+            res.map_err(|_| TossError::Canceled)?
+        }
+    };
+    let mut guard = match work_queue.state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.0.push_back((chunk, permit));
+    work_queue.cv.notify_one();
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_prepared_item(
     engine: &Arc<TossEngine>,
@@ -1717,6 +2007,7 @@ async fn download_prepared_item(
     bytes_done_atomic: &Arc<AtomicU64>,
     completed_atomic: &Arc<AtomicU64>,
     num_streams: usize,
+    emitted_ready: &Mutex<HashSet<usize>>,
 ) -> TossResult<()> {
     let PreparedItem::NeedTransfer {
         index,
@@ -1748,6 +2039,7 @@ async fn download_prepared_item(
             reporter,
             bytes_done_atomic,
             completed_atomic,
+            emitted_ready,
         );
         return Ok(());
     }
@@ -1761,7 +2053,7 @@ async fn download_prepared_item(
         hash_hex: String,
         eof_digest: Option<[u8; 32]>,
     }
-    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<IncomingChunk>(16);
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<IncomingChunk>(24);
 
     let writer_part = part_path.clone();
     let writer_part_str = part_path.to_string_lossy().to_string();
@@ -1911,7 +2203,9 @@ async fn download_prepared_item(
             }
             drop(coalesce_buf);
             raw_file.flush()?;
-            raw_file.sync_data()?;
+            if file_size >= LARGE_FILE_THRESHOLD {
+                raw_file.sync_data()?;
+            }
             drop(raw_file);
 
             if next_chunk == total_chunks {
@@ -2021,7 +2315,7 @@ async fn download_prepared_item(
                     if token.is_cancelled() {
                         return Err(TossError::Canceled);
                     }
-                    let mut pooled_buf = chunk_pool.acquire();
+                    let mut pooled_buf = chunk_pool.acquire_len(0);
                     let frame = tokio::select! {
                         _ = token.cancelled() => return Err(TossError::Canceled),
                         r = read_parallel_chunk_frame_into(&mut recv, &mut pooled_buf) => r?,
@@ -2190,6 +2484,7 @@ async fn download_prepared_item(
         reporter,
         bytes_done_atomic,
         completed_atomic,
+        emitted_ready,
     );
     Ok(())
 }
@@ -2219,6 +2514,7 @@ fn verify_or_decrypt_chunk(
     }
 }
 
+#[allow(dead_code)]
 fn rename_part_no_clobber_sync(
     part: &Path,
     destination: &Path,
@@ -2259,6 +2555,7 @@ fn mark_file_finished(
     reporter: &Arc<Mutex<ProgressReporter>>,
     bytes_done_atomic: &Arc<AtomicU64>,
     completed_atomic: &Arc<AtomicU64>,
+    emitted_ready: &Mutex<HashSet<usize>>,
 ) {
     let completed = completed_atomic.fetch_add(1, Ordering::AcqRel) as usize + 1;
     let total_done = bytes_done_atomic.load(Ordering::Acquire);
@@ -2287,7 +2584,7 @@ fn mark_file_finished(
         rep.set_file(item.file_name.clone(), idx_or_0(index), item.size);
         rep.tick(total_done, item.size, true, STATE_ACTIVE);
     }
-    finish_item(engine, transfer_id, item, index, final_dest);
+    finish_item(engine, transfer_id, item, index, final_dest, emitted_ready);
 }
 
 fn idx_or_0(index: usize) -> usize {
@@ -2300,7 +2597,18 @@ fn finish_item(
     item: &ItemRow,
     index: usize,
     destination: &Path,
+    emitted_ready: &Mutex<HashSet<usize>>,
 ) {
+    let should_emit = {
+        let mut guard = match emitted_ready.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.insert(index)
+    };
+    if !should_emit {
+        return;
+    }
     engine.emit_file_ready(FileReadyEvent {
         transfer_id: transfer_id.to_string(),
         file_name: item.file_name.clone(),

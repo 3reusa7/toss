@@ -10,7 +10,7 @@ use crate::core::{
     default_download_dir, display,
     error::{TossError, TossResult},
     AppSettings, ArchiveRecord, FileMeta, DIR_RECEIVE, DIR_SEND, IT_COMPLETED, ST_COMPLETED,
-    ST_IN_PROGRESS,
+    ST_IN_PROGRESS, ST_PAUSED,
 };
 
 const DEFAULT_CHUNK_SIZE: u64 = 1024 * 1024;
@@ -58,7 +58,23 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS send_resume (
+    transfer_id TEXT PRIMARY KEY,
+    endpoint_secret BLOB NOT NULL,
+    session_id BLOB NOT NULL,
+    master_key BLOB,
+    created_at INTEGER NOT NULL
+);
 "#;
+
+/// Local secrets needed to bring a send share back online with the same ticket.
+pub struct SendResumeRow {
+    pub transfer_id: String,
+    pub endpoint_secret: [u8; 32],
+    pub session_id: [u8; 16],
+    pub master_key: Option<[u8; 32]>,
+    pub created_at: i64,
+}
 
 #[derive(Debug, Clone)]
 pub struct TransferRow {
@@ -761,6 +777,86 @@ impl Db {
         Ok(out)
     }
 
+    pub fn save_send_resume(&self, row: &SendResumeRow) -> TossResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO send_resume
+             (transfer_id, endpoint_secret, session_id, master_key, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                row.transfer_id,
+                &row.endpoint_secret[..],
+                &row.session_id[..],
+                row.master_key.as_ref().map(|k| k.to_vec()),
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_send_resume(&self, transfer_id: &str) -> TossResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM send_resume WHERE transfer_id = ?1",
+            params![transfer_id],
+        )?;
+        Ok(())
+    }
+
+    /// Paused send shares (sender app was closed mid-transfer) that can be brought back online.
+    pub fn resumable_sends(&self) -> TossResult<Vec<SendResumeRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT r.transfer_id, r.endpoint_secret, r.session_id, r.master_key, r.created_at
+             FROM send_resume r JOIN transfers t ON t.id = r.transfer_id
+             WHERE t.direction = ?1 AND t.status = ?2
+             ORDER BY r.created_at",
+        )?;
+        let rows = stmt.query_map(params![DIR_SEND, ST_PAUSED], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (transfer_id, secret, sid, master, created_at) = row?;
+            let (Ok(endpoint_secret), Ok(session_id)) =
+                (<[u8; 32]>::try_from(secret.as_slice()), <[u8; 16]>::try_from(sid.as_slice()))
+            else {
+                continue;
+            };
+            let master_key = match master {
+                Some(m) => match <[u8; 32]>::try_from(m.as_slice()) {
+                    Ok(k) => Some(k),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            out.push(SendResumeRow {
+                transfer_id,
+                endpoint_secret,
+                session_id,
+                master_key,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Claims a restored send for this app instance.
+    pub fn claim_send(&self, transfer_id: &str, owner_instance: &str) -> TossResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE transfers SET status = ?1, owner_instance = ?2 WHERE id = ?3",
+            params![ST_IN_PROGRESS, owner_instance, transfer_id],
+        )?;
+        Ok(())
+    }
+
     pub fn clear(&self) -> TossResult<()> {
         let conn = self.lock();
         conn.execute(
@@ -771,6 +867,10 @@ impl Db {
         conn.execute(
             "DELETE FROM transfers WHERE status <> ?1",
             params![ST_IN_PROGRESS],
+        )?;
+        conn.execute(
+            "DELETE FROM send_resume WHERE transfer_id NOT IN (SELECT id FROM transfers)",
+            [],
         )?;
         Ok(())
     }
@@ -874,7 +974,18 @@ impl Db {
                  WHERE transfer_id = ?1 AND status = 'DOWNLOADING'",
                 params![id],
             )?;
-            let next_status = if direction == DIR_SEND {
+            // A send whose identity was persisted stays resumable: the next launch brings
+            // it back online under the same ticket so the receiver can continue.
+            let resumable_send = direction == DIR_SEND
+                && tx
+                    .query_row(
+                        "SELECT 1 FROM send_resume WHERE transfer_id = ?1",
+                        params![id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+            let next_status = if direction == DIR_SEND && !resumable_send {
                 "CANCELED"
             } else {
                 "PAUSED"

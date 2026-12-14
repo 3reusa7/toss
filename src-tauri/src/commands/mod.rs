@@ -32,7 +32,7 @@ pub async fn pause_transfer(state: EngineState<'_>, transfer_id: String) -> AppR
 #[tauri::command]
 pub async fn resume_send(state: EngineState<'_>, transfer_id: String) -> AppResult<()> {
     let engine = state.inner().clone();
-    session::resume_send(engine.as_ref(), &transfer_id).await
+    session::resume_send(&engine, &transfer_id).await
 }
 
 #[tauri::command]

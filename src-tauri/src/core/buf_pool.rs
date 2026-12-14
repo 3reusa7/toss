@@ -46,6 +46,11 @@ impl BufferPool {
 
     /// Acquires a reusable buffer resized to `buf_capacity`.
     pub fn acquire(&self) -> PooledBuf {
+        self.acquire_len(self.inner.buf_capacity)
+    }
+
+    /// Acquires a reusable buffer resized only to `len` (preserving underlying capacity).
+    pub fn acquire_len(&self, len: usize) -> PooledBuf {
         let mut vec = {
             let mut guard = match self.inner.free.lock() {
                 Ok(g) => g,
@@ -53,9 +58,9 @@ impl BufferPool {
             };
             guard.pop()
         }
-        .unwrap_or_else(|| vec![0u8; self.inner.buf_capacity]);
-        if vec.len() != self.inner.buf_capacity {
-            vec.resize(self.inner.buf_capacity, 0);
+        .unwrap_or_else(|| Vec::with_capacity(self.inner.buf_capacity.max(len)));
+        if vec.len() != len {
+            vec.resize(len, 0);
         }
         PooledBuf {
             buf: Some(vec),
