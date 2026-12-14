@@ -1,0 +1,48 @@
+[package]
+name = "toss"
+version = "0.1.0"
+description = "Toss — hand-drawn peer to peer file transfer"
+authors = ["Toss"]
+edition = "2021"
+rust-version = "1.91"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "io-util"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+iroh = "1"
+iroh-mdns-address-lookup = "0.6"
+noq-proto = "1.7"
+socket2 = "0.6"
+argon2 = "0.6"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.4"
+bs58 = "0.5"
+data-encoding = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rayon = "1"
+uuid = { version = "1", features = ["v4"] }
+blake3 = "1"
+keepawake = "0.6"
+fs4 = "1"
+opener = "0.8"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

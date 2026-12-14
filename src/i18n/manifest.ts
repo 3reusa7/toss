@@ -1,0 +1,17 @@
+export const LOCALES = [
+  { code: "en", endonym: "English", englishName: "English", dir: "ltr" },
+  { code: "ar", endonym: "العربية", englishName: "Arabic", dir: "rtl" },
+  { code: "es", endonym: "Español", englishName: "Spanish", dir: "ltr" },
+  { code: "fr", endonym: "Français", englishName: "French", dir: "ltr" },
+  { code: "de", endonym: "Deutsch", englishName: "German", dir: "ltr" },
+  { code: "pt", endonym: "Português", englishName: "Portuguese", dir: "ltr" },
+  { code: "ru", endonym: "Русский", englishName: "Russian", dir: "ltr" },
+  { code: "tr", endonym: "Türkçe", englishName: "Turkish", dir: "ltr" },
+  { code: "zh", endonym: "简体中文", englishName: "Simplified Chinese", dir: "ltr" },
+  { code: "ja", endonym: "日本語", englishName: "Japanese", dir: "ltr" },
+  { code: "ko", endonym: "한국어", englishName: "Korean", dir: "ltr" },
+  { code: "hi", endonym: "हिन्दी", englishName: "Hindi", dir: "ltr" },
+  { code: "id", endonym: "Bahasa Indonesia", englishName: "Indonesian", dir: "ltr" },
+  { code: "it", endonym: "Italiano", englishName: "Italian", dir: "ltr" },
+  { code: "ur", endonym: "اردو", englishName: "Urdu", dir: "rtl" },
+] as const;
