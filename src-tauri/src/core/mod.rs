@@ -348,26 +348,39 @@ impl ActiveSendProgress {
             return None;
         }
         let elapsed = now.duration_since(self.last_time).as_secs_f64().max(0.001);
-        let instant = self.sent_bytes.saturating_sub(self.last_bytes) as f64 / elapsed;
-        let raw_speed = if state != STATE_ACTIVE {
-            0.0
-        } else if self.speed <= 0.0 {
-            instant
-        } else {
-            self.speed * 0.65 + instant * 0.35
-        };
-        let (bytes_done, file_percent, speed_bps) = transfer::sanitize_progress(
-            self.sent_bytes,
-            self.last_bytes,
-            self.total_bytes,
-            self.current_done,
-            self.current_size,
-            raw_speed,
-        );
+        let (bytes_done, file_percent, speed_bps) =
+            if force && state == STATE_ACTIVE && elapsed < 0.12 && self.speed > 0.0 {
+                transfer::sanitize_progress(
+                    self.sent_bytes,
+                    self.last_bytes,
+                    self.total_bytes,
+                    self.current_done,
+                    self.current_size,
+                    self.speed,
+                )
+            } else {
+                let instant = self.sent_bytes.saturating_sub(self.last_bytes) as f64 / elapsed;
+                let raw_speed = if state != STATE_ACTIVE {
+                    0.0
+                } else if self.speed <= 0.0 {
+                    instant
+                } else {
+                    self.speed * 0.65 + instant * 0.35
+                };
+                let sanitized = transfer::sanitize_progress(
+                    self.sent_bytes,
+                    self.last_bytes,
+                    self.total_bytes,
+                    self.current_done,
+                    self.current_size,
+                    raw_speed,
+                );
+                self.last_time = now;
+                self.last_bytes = sanitized.0;
+                sanitized
+            };
         self.speed = speed_bps;
-        self.last_time = now;
         self.last_emit = now;
-        self.last_bytes = bytes_done;
         let resolved_mode = if state == STATE_RECONNECTING {
             ConnectionMode::Reconnecting
         } else {
@@ -416,6 +429,13 @@ fn is_instance_lock_alive(locks_dir: &Path, instance_id: &str) -> bool {
     }
 }
 
+struct CachedPreview {
+    ticket: String,
+    auth_proof: Option<[u8; 32]>,
+    cached_at: Instant,
+    preview: CollectionPreview,
+}
+
 pub struct TossEngine {
     pub instance_id: String,
     pub sink: Arc<dyn EventSink>,
@@ -425,6 +445,7 @@ pub struct TossEngine {
     pub write_pool: buf_pool::BufferPool,
     pub receive_tasks: Mutex<HashMap<String, ActiveReceiveTask>>,
     pub send_sessions: Mutex<HashMap<String, ActiveSendHandle>>,
+    preview_cache: Mutex<Option<CachedPreview>>,
     pub force_local_test: bool,
     _instance_lock: Mutex<Option<InstanceLockGuard>>,
 }
@@ -473,12 +494,52 @@ impl TossEngine {
             write_pool: buf_pool::BufferPool::new(4 * 1024 * 1024, 4),
             receive_tasks: Mutex::new(HashMap::new()),
             send_sessions: Mutex::new(HashMap::new()),
+            preview_cache: Mutex::new(None),
             force_local_test,
             _instance_lock: Mutex::new(Some(InstanceLockGuard {
                 _file: lock_file,
                 path: lock_path,
             })),
         })
+    }
+
+    pub fn cache_preview(
+        &self,
+        ticket: String,
+        auth_proof: Option<[u8; 32]>,
+        preview: CollectionPreview,
+    ) {
+        let mut guard = match self.preview_cache.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(CachedPreview {
+            ticket,
+            auth_proof,
+            cached_at: Instant::now(),
+            preview,
+        });
+    }
+
+    pub fn take_cached_preview(
+        &self,
+        ticket: &str,
+        auth_proof: Option<[u8; 32]>,
+    ) -> Option<CollectionPreview> {
+        let mut guard = match self.preview_cache.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let matches = guard.as_ref().is_some_and(|entry| {
+            entry.ticket == ticket
+                && entry.auth_proof == auth_proof
+                && entry.cached_at.elapsed() < Duration::from_secs(120)
+        });
+        if matches {
+            guard.take().map(|entry| entry.preview)
+        } else {
+            None
+        }
     }
 
     pub fn emit_progress(&self, payload: ProgressEvent) {
@@ -568,6 +629,35 @@ impl TossEngine {
         sessions.insert(id, handle);
     }
 
+    pub fn has_send_session(&self, id: &str) -> bool {
+        match self.send_sessions.lock() {
+            Ok(guard) => guard.contains_key(id),
+            Err(poisoned) => poisoned.into_inner().contains_key(id),
+        }
+    }
+
+    /// True while any share is being served or any download is running; closing the
+    /// window then hides Toss to the tray instead of quitting.
+    pub fn has_active_transfers(&self) -> bool {
+        let sends = {
+            let guard = match self.send_sessions.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.values().any(|s| {
+                s.progress
+                    .lock()
+                    .map(|p| p.sent_bytes < p.total_bytes)
+                    .unwrap_or(true)
+            })
+        };
+        let recvs = match self.receive_tasks.lock() {
+            Ok(guard) => !guard.is_empty(),
+            Err(poisoned) => !poisoned.into_inner().is_empty(),
+        };
+        sends || recvs
+    }
+
     pub fn finish_send_session(&self, id: &str) {
         let mut sessions = match self.send_sessions.lock() {
             Ok(guard) => guard,
@@ -630,6 +720,9 @@ impl TossEngine {
         let _ = self
             .db
             .recover_stale_transfers_with_live_check(|inst| inst != my_id);
+        if let Ok(mut guard) = self.preview_cache.lock() {
+            guard.take();
+        }
         if let Ok(mut guard) = self._instance_lock.lock() {
             guard.take();
         }

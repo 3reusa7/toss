@@ -1,11 +1,46 @@
-//! Keeps the machine awake while a transfer is in flight.
+//! Keeps the machine awake and enables high-resolution 1ms OS timers while a transfer is in flight.
 //! The guard is dropped as soon as the transfer task ends (success, cancel or drop).
+
+#[cfg(target_os = "windows")]
+struct TimerPeriodGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl TimerPeriodGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self(ok)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
 
 pub struct SleepGuard {
     _inner: Option<keepawake::KeepAwake>,
+    #[cfg(target_os = "windows")]
+    _timer: TimerPeriodGuard,
 }
 
 pub fn engage() -> SleepGuard {
+    #[cfg(target_os = "windows")]
+    let timer = TimerPeriodGuard::acquire();
+
     let created = keepawake::Builder::default()
         .display(false)
         .idle(true)
@@ -18,10 +53,16 @@ pub fn engage() -> SleepGuard {
     match created {
         Ok(awake) => SleepGuard {
             _inner: Some(awake),
+            #[cfg(target_os = "windows")]
+            _timer: timer,
         },
         Err(err) => {
             tracing::warn!("could not inhibit sleep: {err}");
-            SleepGuard { _inner: None }
+            SleepGuard {
+                _inner: None,
+                #[cfg(target_os = "windows")]
+                _timer: timer,
+            }
         }
     }
 }

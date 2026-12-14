@@ -23,7 +23,7 @@ pub const TOSS_ALPN: &[u8] = b"/toss/xfer/1";
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 pub const LARGE_SAMPLE_THRESHOLD: u64 = 4 * 1024 * 1024;
 pub const TINY_FILE_THRESHOLD: u64 = 128 * 1024;
-pub const PACKED_BATCH_MAX_FILES: usize = 128;
+pub const PACKED_BATCH_MAX_FILES: usize = 512;
 pub const PACKED_BATCH_MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_FRAME_LEN: usize = 64 * 1024 * 1024;
 
@@ -110,7 +110,7 @@ fn pick_best_ipv4_hint(addr: &EndpointAddr) -> (Option<u16>, Option<SocketAddrV4
         }
     }
 
-    if let Some(hint) = private_hint.or(public_hint) {
+    if let Some(hint) = public_hint.or(private_hint) {
         (None, Some(hint))
     } else {
         (loopback_port, None)
@@ -607,15 +607,13 @@ pub async fn write_parallel_chunk_frame(
 ) -> TossResult<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| TossError::protocol_mismatch("chunk payload exceeds u32"))?;
-    let mut hdr = [0u8; 49];
-    hdr[0..4].copy_from_slice(&frame.file_index.to_le_bytes());
-    hdr[4..12].copy_from_slice(&frame.chunk_index.to_le_bytes());
-    hdr[12..16].copy_from_slice(&len.to_le_bytes());
-    hdr[16] = frame.flags;
-    hdr[17..49].copy_from_slice(&frame.chunk_hash_or_tag);
-    send.write_all(&hdr)
-        .await
-        .map_err(|e| TossError::connection_failed(format!("write chunk header: {e}")))?;
+    let mut hdr_buf = [0u8; 97];
+    hdr_buf[0..4].copy_from_slice(&frame.file_index.to_le_bytes());
+    hdr_buf[4..12].copy_from_slice(&frame.chunk_index.to_le_bytes());
+    hdr_buf[12..16].copy_from_slice(&len.to_le_bytes());
+    hdr_buf[16] = frame.flags;
+    hdr_buf[17..49].copy_from_slice(&frame.chunk_hash_or_tag);
+    let mut hdr_len = 49usize;
     if let Some(ref eof) = frame.eof_hash {
         let expected = if (frame.flags & FRAME_FLAG_EOF_SEALED) != 0 {
             48
@@ -625,10 +623,12 @@ pub async fn write_parallel_chunk_frame(
         if eof.len() != expected {
             return Err(TossError::protocol_mismatch("invalid eof hash length"));
         }
-        send.write_all(eof)
-            .await
-            .map_err(|e| TossError::connection_failed(format!("write chunk eof hash: {e}")))?;
+        hdr_buf[49..49 + expected].copy_from_slice(eof);
+        hdr_len += expected;
     }
+    send.write_all(&hdr_buf[..hdr_len])
+        .await
+        .map_err(|e| TossError::connection_failed(format!("write chunk header: {e}")))?;
     if !payload.is_empty() {
         send.write_all(payload)
             .await
@@ -751,8 +751,31 @@ pub async fn read_packed_batch_request(recv: &mut RecvStream) -> TossResult<Pack
     Ok(PackedSmallBatch { file_indices: out })
 }
 
+/// Appends one serialized tiny-file frame (`[status: u8][file_index: u32 LE][size: u32 LE][tag_or_hash: 32][payload]`) into `out`.
+pub fn append_packed_file_frame(
+    out: &mut Vec<u8>,
+    status: WireStatus,
+    file_index: u32,
+    tag_or_hash: &[u8; 32],
+    payload: &[u8],
+) -> TossResult<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| TossError::protocol_mismatch("packed file length exceeds u32"))?;
+    let mut hdr = [0u8; 41];
+    hdr[0] = status as u8;
+    hdr[1..5].copy_from_slice(&file_index.to_le_bytes());
+    hdr[5..9].copy_from_slice(&len.to_le_bytes());
+    hdr[9..41].copy_from_slice(tag_or_hash);
+    out.extend_from_slice(&hdr);
+    if !payload.is_empty() {
+        out.extend_from_slice(payload);
+    }
+    Ok(())
+}
+
 /// Writes one tiny-file frame onto a persistent packed QUIC stream:
 /// `[status: u8][file_index: u32 LE][size: u32 LE][tag_or_hash: 32][payload]`
+#[allow(dead_code)]
 pub async fn write_packed_file_frame(
     send: &mut SendStream,
     status: WireStatus,

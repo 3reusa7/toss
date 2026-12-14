@@ -1,6 +1,6 @@
 [package]
 name = "toss"
-version = "0.1.0"
+version = "0.1.1"
 description = "Toss — hand-drawn peer to peer file transfer"
 authors = ["Toss"]
 edition = "2021"
@@ -10,7 +10,7 @@ rust-version = "1.91"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 serde = { version = "1", features = ["derive"] }

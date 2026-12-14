@@ -237,11 +237,14 @@ export default function App() {
       full_path: event.full_path,
       index: event.index,
     });
+    if (map.size > 250) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
     const flush = () => {
       readyFlushTimerRef.current = null;
       // Keep React state bounded to recent/active items; ReceiveView only displays 50 rows.
-      const values = Array.from(readyFilesMapRef.current.values());
-      setReadyFiles(values.length > 200 ? values.slice(-200) : values);
+      setReadyFiles(Array.from(readyFilesMapRef.current.values()));
     };
     if (map.size <= 50) {
       flush();

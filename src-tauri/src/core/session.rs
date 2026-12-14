@@ -22,18 +22,17 @@ use zeroize::Zeroizing;
 
 use crate::core::{
     buf_pool::{BufferPool, PooledBuf},
-    db::{ItemRow, TransferRow},
+    db::{ItemRow, SendResumeRow, TransferRow},
     display::{self, DisplayInfo},
     error::{TossError, TossResult},
     net_tune,
     protocol::{
         self, chunk_count_for_size, compute_chunk_tree_eof, compute_fast_fingerprint,
         compute_metadata_fingerprint, read_ack, read_packed_batch_request, read_request, write_ack,
-        write_frame, write_packed_file_frame, write_parallel_chunk_frame, write_request, Ack,
-        Handshake, Manifest, ManifestItem, ParallelChunkFrame, TossTicket, WireRequest,
-        WireStatus, CHUNK_SIZE, FRAME_FLAG_EOF_PLAIN, FRAME_FLAG_EOF_SEALED,
-        LARGE_SAMPLE_THRESHOLD, MAX_MANIFEST_FRAME_LEN, PROTOCOL_VERSION, TINY_FILE_THRESHOLD,
-        TOSS_ALPN,
+        write_frame, write_parallel_chunk_frame, write_request, Ack, Handshake, Manifest,
+        ManifestItem, ParallelChunkFrame, TossTicket, WireRequest, WireStatus, CHUNK_SIZE,
+        FRAME_FLAG_EOF_PLAIN, FRAME_FLAG_EOF_SEALED, LARGE_SAMPLE_THRESHOLD,
+        MAX_MANIFEST_FRAME_LEN, PROTOCOL_VERSION, TINY_FILE_THRESHOLD, TOSS_ALPN,
     },
     security::{
         self,
@@ -45,6 +44,9 @@ use crate::core::{
     IT_COMPLETED, IT_PENDING, STATE_ACTIVE, STATE_PAUSED, ST_CANCELED, ST_COMPLETED,
     ST_IN_PROGRESS, ST_PAUSED, STOP_CANCEL, STOP_NONE, STOP_PAUSE,
 };
+
+/// Tiny files read concurrently per packed stream on the sender.
+const PACKED_READ_WINDOW: usize = 64;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -276,18 +278,18 @@ pub async fn start_send(
         .filter(|s| !s.is_empty());
     let locked = trimmed_pw.is_some();
 
-    let (salt, base_nonce, crypto_opt) = if let Some(pw) = trimmed_pw {
+    let (salt, base_nonce, crypto_opt, master_key) = if let Some(pw) = trimmed_pw {
         let pw_zero = Zeroizing::new(pw);
         let salt: [u8; SALT_LEN] = crypto::random_bytes()?;
         let base_nonce: [u8; BASE_NONCE_LEN] = crypto::random_bytes()?;
-        let derived = tokio::task::spawn_blocking(move || {
-            SessionCrypto::derive_from_password(&pw_zero, session_id, salt, base_nonce)
+        let (derived, master) = tokio::task::spawn_blocking(move || {
+            SessionCrypto::derive_with_master(&pw_zero, session_id, salt, base_nonce)
         })
         .await
         .map_err(TossError::engine)??;
-        (salt, base_nonce, Some(Arc::new(derived)))
+        (salt, base_nonce, Some(Arc::new(derived)), Some(master))
     } else {
-        ([0u8; SALT_LEN], [0u8; BASE_NONCE_LEN], None)
+        ([0u8; SALT_LEN], [0u8; BASE_NONCE_LEN], None, None)
     };
 
     let manifest = Manifest {
@@ -306,7 +308,9 @@ pub async fn start_send(
     } else {
         Some(settings.custom_relay_url.as_str())
     };
-    let endpoint = net_tune::bind_ephemeral_endpoint(
+    let endpoint_secret = iroh::SecretKey::generate();
+    let endpoint = net_tune::bind_endpoint_with_key(
+        endpoint_secret.clone(),
         settings.lan_only,
         custom_relay,
         engine.force_local_test,
@@ -365,15 +369,63 @@ pub async fn start_send(
             &nonce_hex,
             IT_PENDING,
         )?;
+        if let Err(err) = engine.db.save_send_resume(&SendResumeRow {
+            transfer_id: transfer_id.clone(),
+            endpoint_secret: endpoint_secret.to_bytes(),
+            session_id,
+            master_key: master_key.as_deref().copied(),
+            created_at: now_secs(),
+        }) {
+            tracing::warn!("could not persist send identity, share will not survive restart: {err}");
+        }
     }
+    drop(master_key);
 
+    launch_send_session(
+        engine,
+        transfer_id.clone(),
+        session_id,
+        manifest_bytes,
+        server_items,
+        crypto_opt,
+        &settings,
+        endpoint,
+        &items,
+    );
+
+    Ok(SendSession {
+        transfer_id,
+        ticket,
+        display_name: display_info.display_name,
+        extra_count: display_info.extra_count,
+        is_folder: display_info.is_folder,
+        total_files: items.len(),
+        total_bytes,
+        items,
+        locked,
+        lan_only: settings.lan_only,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_send_session(
+    engine: &Arc<TossEngine>,
+    transfer_id: String,
+    session_id: [u8; 16],
+    manifest_bytes: Vec<u8>,
+    server_items: Vec<SendItemEntry>,
+    crypto_opt: Option<Arc<SessionCrypto>>,
+    settings: &crate::core::AppSettings,
+    endpoint: Endpoint,
+    items: &[FileMeta],
+) {
     let token = CancellationToken::new();
     let paused = Arc::new(AtomicBool::new(false));
     let paused_notify = Arc::new(Notify::new());
     let revoked = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(Mutex::new(ActiveSendProgress::new(
         transfer_id.clone(),
-        &items,
+        items,
     )));
     #[cfg(test)]
     let served_chunks_log = Arc::new(Mutex::new(Vec::new()));
@@ -406,7 +458,7 @@ pub async fn start_send(
     });
 
     engine.register_send_session(
-        transfer_id.clone(),
+        transfer_id,
         ActiveSendHandle {
             token,
             paused,
@@ -421,19 +473,151 @@ pub async fn start_send(
             handle,
         },
     );
+}
 
-    Ok(SendSession {
-        transfer_id,
-        ticket,
-        display_name: display_info.display_name,
-        extra_count: display_info.extra_count,
-        is_folder: display_info.is_folder,
-        total_files: items.len(),
-        total_bytes,
-        items,
-        locked,
-        lan_only: settings.lan_only,
-    })
+/// How long an unfinished share stays resumable after the sender closes the app.
+const SEND_RESUME_MAX_AGE_SECS: i64 = 14 * 24 * 60 * 60;
+
+/// Brings every unfinished send share back online after the app starts, under the
+/// same EndpointId and session keys, so receivers can resume with the original ticket.
+pub async fn restore_send_sessions(engine: &Arc<TossEngine>) -> Vec<String> {
+    let rows = match engine.db.resumable_sends() {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!("could not list resumable sends: {err}");
+            return Vec::new();
+        }
+    };
+    let mut restored = Vec::new();
+    for row in rows {
+        let id = row.transfer_id.clone();
+        if now_secs().saturating_sub(row.created_at) > SEND_RESUME_MAX_AGE_SECS {
+            let _ = engine.db.update_status(&id, ST_CANCELED);
+            let _ = engine.db.delete_send_resume(&id);
+            continue;
+        }
+        match restore_one_send(engine, row).await {
+            Ok(()) => {
+                tracing::info!("restored send share {id}");
+                restored.push(id);
+            }
+            Err(err) => {
+                tracing::warn!("could not restore send share {id}: {err}");
+                let _ = engine.db.update_status(&id, ST_CANCELED);
+                let _ = engine.db.delete_send_resume(&id);
+            }
+        }
+    }
+    restored
+}
+
+async fn restore_one_send(
+    engine: &Arc<TossEngine>,
+    row: crate::core::db::SendResumeRow,
+) -> TossResult<()> {
+    if engine.has_send_session(&row.transfer_id) {
+        return Ok(());
+    }
+    let record = engine
+        .db
+        .transfer(&row.transfer_id)?
+        .ok_or(TossError::FileNotFound)?;
+    let ticket = TossTicket::decode(&record.ticket)?;
+    if ticket.session_id != row.session_id {
+        return Err(TossError::InvalidTicket);
+    }
+    let crypto_opt = match (ticket.locked, row.master_key) {
+        (true, Some(master)) => Some(Arc::new(SessionCrypto::from_master(
+            &master,
+            ticket.session_id,
+            ticket.salt,
+            ticket.base_nonce,
+        ))),
+        (true, None) => return Err(TossError::PasswordRequired),
+        (false, _) => None,
+    };
+
+    let mut rows = engine.db.items(&row.transfer_id)?;
+    rows.sort_by_key(|r| r.file_index);
+    let mut items = Vec::with_capacity(rows.len());
+    let mut server_items = Vec::with_capacity(rows.len());
+    let mut manifest_items = Vec::with_capacity(rows.len());
+    for (pos, r) in rows.into_iter().enumerate() {
+        let file_index = u32::try_from(r.file_index).map_err(|_| TossError::InvalidTicket)?;
+        if file_index as usize != pos || r.source_path.trim().is_empty() {
+            return Err(TossError::FileNotFound);
+        }
+        let source_path = PathBuf::from(&r.source_path);
+        // A file that changed size since the share was created can no longer be served
+        // consistently; the receiver's per-chunk BLAKE3 checks catch content edits.
+        match std::fs::metadata(to_fs_path(&source_path)) {
+            Ok(meta) if meta.len() == r.size => {}
+            _ => return Err(TossError::FileNotFound),
+        }
+        server_items.push(SendItemEntry {
+            source_path,
+            size: r.size,
+            chunk_hashes: Mutex::new(vec![None; chunk_count_for_size(r.size) as usize]),
+        });
+        manifest_items.push(ManifestItem {
+            file_index,
+            name: r.file_name.clone(),
+            relative_path: r.relative_path.clone(),
+            size: r.size,
+            fingerprint: r.fingerprint.clone(),
+            chunk_size: CHUNK_SIZE as u32,
+        });
+        items.push(FileMeta {
+            file_index: Some(file_index),
+            name: r.file_name,
+            relative_path: r.relative_path,
+            size: r.size,
+            fingerprint: r.fingerprint,
+        });
+    }
+
+    let manifest = Manifest {
+        protocol_version: PROTOCOL_VERSION,
+        items: manifest_items,
+    };
+    let raw_manifest = postcard::to_stdvec(&manifest).map_err(TossError::engine)?;
+    let manifest_bytes = if let Some(ref c) = crypto_opt {
+        c.encrypt_manifest(&raw_manifest)?
+    } else {
+        raw_manifest
+    };
+
+    let settings = engine.db.settings()?;
+    let custom_relay = if settings.custom_relay_url.trim().is_empty() {
+        None
+    } else {
+        Some(settings.custom_relay_url.as_str())
+    };
+    let endpoint = net_tune::bind_endpoint_with_key(
+        iroh::SecretKey::from_bytes(&row.endpoint_secret),
+        settings.lan_only,
+        custom_relay,
+        engine.force_local_test,
+        vec![TOSS_ALPN.to_vec()],
+    )
+    .await?;
+    if endpoint.id() != ticket.addr.id {
+        return Err(TossError::InvalidTicket);
+    }
+
+    engine.db.claim_send(&row.transfer_id, &engine.instance_id)?;
+    launch_send_session(
+        engine,
+        row.transfer_id,
+        row.session_id,
+        manifest_bytes,
+        server_items,
+        crypto_opt,
+        &settings,
+        endpoint,
+        &items,
+    );
+    Ok(())
 }
 
 async fn serve_send_session(endpoint: Endpoint, state: Arc<SendSessionState>) {
@@ -599,7 +783,7 @@ async fn handle_wire_request(
                     buf: PooledBuf,
                 }
 
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<TossResult<OutChunk>>(8);
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<TossResult<OutChunk>>(16);
                 let path = entry.source_path.clone();
                 let size = entry.size;
                 let crypto = state.crypto.clone();
@@ -632,8 +816,7 @@ async fn handle_wire_request(
                         }
                         let offset = chunk_idx.saturating_mul(CHUNK_SIZE as u64);
                         let len = size.saturating_sub(offset).min(CHUNK_SIZE as u64) as usize;
-                        let mut buf = pool.acquire();
-                        buf.set_len_exact(len);
+                        let mut buf = pool.acquire_len(len);
                         if len > 0 {
                             if let Err(err) = file.read_exact(&mut buf[..len]) {
                                 let _ = tx.blocking_send(Err(TossError::from(err)));
@@ -823,7 +1006,8 @@ async fn handle_wire_request(
         }
         WireRequest::PackedStream(_) => {
             write_ack(&mut send, Ack::ok()).await?;
-            let tiny_pool = BufferPool::new(TINY_FILE_THRESHOLD as usize, 16);
+            let tiny_pool = BufferPool::new(TINY_FILE_THRESHOLD as usize, PACKED_READ_WINDOW);
+            let mut out_buf = Vec::with_capacity(256 * 1024);
             loop {
                 let batch = read_packed_batch_request(&mut recv).await?;
                 if batch.file_indices.is_empty() {
@@ -850,7 +1034,7 @@ async fn handle_wire_request(
                     buf: Option<PooledBuf>,
                 }
 
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<PackedChunkOut>(16);
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<PackedChunkOut>(64);
                 let state_cl = state.clone();
                 let pool_cl = tiny_pool.clone();
                 let cancel = state.token.clone();
@@ -858,77 +1042,60 @@ async fn handle_wire_request(
                 let batch_len = batch_indices.len();
 
                 let reader_task = tokio::task::spawn_blocking(move || {
-                    for file_index in batch_indices {
-                        if cancel.is_cancelled() {
-                            return;
-                        }
+                    let fail = |file_index: u32, status: WireStatus| PackedChunkOut {
+                        file_index,
+                        status,
+                        tag_or_hash: [0u8; 32],
+                        len: 0,
+                        buf: None,
+                    };
+                    // Opening many tiny files one by one is dominated by per-open latency
+                    // (antivirus scanning, NTFS metadata), so read a window of files in
+                    // parallel and emit them in request order.
+                    let read_one = |file_index: u32| -> PackedChunkOut {
                         let Some(entry) = state_cl.items.get(file_index as usize) else {
-                            let _ = tx.blocking_send(PackedChunkOut {
-                                file_index,
-                                status: WireStatus::OutOfRange,
-                                tag_or_hash: [0u8; 32],
-                                len: 0,
-                                buf: None,
-                            });
-                            continue;
+                            return fail(file_index, WireStatus::OutOfRange);
                         };
                         if entry.size > TINY_FILE_THRESHOLD {
-                            let _ = tx.blocking_send(PackedChunkOut {
-                                file_index,
-                                status: WireStatus::OutOfRange,
-                                tag_or_hash: [0u8; 32],
-                                len: 0,
-                                buf: None,
-                            });
-                            continue;
+                            return fail(file_index, WireStatus::OutOfRange);
                         }
                         let len = entry.size as usize;
-                        let mut buf = pool_cl.acquire();
-                        buf.set_len_exact(len);
+                        let mut buf = pool_cl.acquire_len(len);
                         if len > 0 {
                             let fs_path = to_fs_path(&entry.source_path);
                             let read_res = File::open(&fs_path)
                                 .and_then(|mut f| f.read_exact(&mut buf[..len]));
                             if read_res.is_err() {
-                                let _ = tx.blocking_send(PackedChunkOut {
-                                    file_index,
-                                    status: WireStatus::IoError,
-                                    tag_or_hash: [0u8; 32],
-                                    len: 0,
-                                    buf: None,
-                                });
-                                continue;
+                                return fail(file_index, WireStatus::IoError);
                             }
                         }
                         let mut tag_or_hash = [0u8; 32];
                         if let Some(ref c) = state_cl.crypto {
                             match c.encrypt_chunk_in_place(file_index, 0, true, &mut buf[..len]) {
                                 Ok(tag) => tag_or_hash[..16].copy_from_slice(&tag),
-                                Err(_) => {
-                                    let _ = tx.blocking_send(PackedChunkOut {
-                                        file_index,
-                                        status: WireStatus::IoError,
-                                        tag_or_hash: [0u8; 32],
-                                        len: 0,
-                                        buf: None,
-                                    });
-                                    continue;
-                                }
+                                Err(_) => return fail(file_index, WireStatus::IoError),
                             }
                         } else {
                             tag_or_hash = *blake3::hash(&buf[..len]).as_bytes();
                         }
-                        if tx
-                            .blocking_send(PackedChunkOut {
-                                file_index,
-                                status: WireStatus::Ok,
-                                tag_or_hash,
-                                len,
-                                buf: Some(buf),
-                            })
-                            .is_err()
-                        {
+                        PackedChunkOut {
+                            file_index,
+                            status: WireStatus::Ok,
+                            tag_or_hash,
+                            len,
+                            buf: Some(buf),
+                        }
+                    };
+                    for window in batch_indices.chunks(PACKED_READ_WINDOW) {
+                        if cancel.is_cancelled() {
                             return;
+                        }
+                        let outs: Vec<PackedChunkOut> =
+                            window.par_iter().map(|&idx| read_one(idx)).collect();
+                        for out in outs {
+                            if tx.blocking_send(out).is_err() {
+                                return;
+                            }
                         }
                     }
                 });
@@ -938,22 +1105,44 @@ async fn handle_wire_request(
                     if state.token.is_cancelled() || state.revoked.load(Ordering::Acquire) {
                         break;
                     }
-                    let slice = item.buf.as_deref().map(|b| &b[..item.len]).unwrap_or(&[]);
-                    write_packed_file_frame(
-                        &mut send,
-                        item.status,
-                        item.file_index,
-                        &item.tag_or_hash,
-                        slice,
-                    )
-                    .await?;
-                    drop(item.buf);
-                    if item.status == WireStatus::Ok {
-                        sent_progress.push((item.file_index, item.len as u64));
-                        #[cfg(test)]
-                        if let Ok(mut log) = state.served_chunks_log.lock() {
-                            log.push((item.file_index, 0));
+                    out_buf.clear();
+                    let push_item = |out: &mut Vec<u8>,
+                                     prog: &mut Vec<(u32, u64)>,
+                                     item: PackedChunkOut|
+                     -> TossResult<()> {
+                        let slice = item.buf.as_deref().map(|b| &b[..item.len]).unwrap_or(&[]);
+                        protocol::append_packed_file_frame(
+                            out,
+                            item.status,
+                            item.file_index,
+                            &item.tag_or_hash,
+                            slice,
+                        )?;
+                        if item.status == WireStatus::Ok {
+                            prog.push((item.file_index, item.len as u64));
+                            #[cfg(test)]
+                            if let Ok(mut log) = state.served_chunks_log.lock() {
+                                log.push((item.file_index, 0));
+                            }
                         }
+                        drop(item.buf);
+                        Ok(())
+                    };
+                    push_item(&mut out_buf, &mut sent_progress, item)?;
+                    while out_buf.len() < 256 * 1024 {
+                        if state.token.is_cancelled() || state.revoked.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match rx.try_recv() {
+                            Ok(next) => push_item(&mut out_buf, &mut sent_progress, next)?,
+                            Err(_) => break,
+                        }
+                    }
+                    if !out_buf.is_empty() {
+                        send.write_all(&out_buf).await.map_err(|e| {
+                            TossError::connection_failed(format!("write packed batch: {e}"))
+                        })?;
+                        out_buf.clear();
                     }
                 }
                 let _ = reader_task.await;
@@ -983,6 +1172,7 @@ async fn handle_wire_request(
                     .db
                     .update_progress(&state.transfer_id, state.items.len(), total_bytes);
                 let _ = state.engine.db.update_status(&state.transfer_id, ST_COMPLETED);
+                let _ = state.engine.db.delete_send_resume(&state.transfer_id);
                 let _ = state
                     .engine
                     .db
@@ -1059,71 +1249,31 @@ pub async fn connect_to_peer(
     }
 }
 
-pub async fn preview_ticket(
-    engine: &TossEngine,
-    ticket_text: &str,
+async fn derive_session_crypto(
+    ticket: &TossTicket,
     password: Option<String>,
-) -> TossResult<CollectionPreview> {
-    let ticket = TossTicket::decode(ticket_text)?;
-    let trimmed_pw = password
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if ticket.locked && trimmed_pw.is_none() {
-        return Ok(CollectionPreview {
-            ticket: ticket_text.trim().to_string(),
-            display_name: String::new(),
-            extra_count: 0,
-            is_folder: false,
-            total_files: 0,
-            total_bytes: 0,
-            items: Vec::new(),
-            locked: true,
-            unlocked: false,
-        });
+) -> TossResult<Option<Arc<SessionCrypto>>> {
+    if !ticket.locked {
+        return Ok(None);
     }
+    let pw = password.ok_or(TossError::PasswordRequired)?;
+    let pw_zero = Zeroizing::new(pw);
+    let sid = ticket.session_id;
+    let salt = ticket.salt;
+    let nonce = ticket.base_nonce;
+    let derived = tokio::task::spawn_blocking(move || {
+        SessionCrypto::derive_from_password(&pw_zero, sid, salt, nonce)
+    })
+    .await
+    .map_err(TossError::engine)??;
+    Ok(Some(Arc::new(derived)))
+}
 
-    let crypto_opt = if ticket.locked {
-        let pw = trimmed_pw.ok_or(TossError::PasswordRequired)?;
-        let pw_zero = Zeroizing::new(pw);
-        let sid = ticket.session_id;
-        let salt = ticket.salt;
-        let nonce = ticket.base_nonce;
-        let derived = tokio::task::spawn_blocking(move || {
-            SessionCrypto::derive_from_password(&pw_zero, sid, salt, nonce)
-        })
-        .await
-        .map_err(TossError::engine)??;
-        Some(derived)
-    } else {
-        None
-    };
-
-    let settings = engine.db.settings()?;
-    let custom_relay = if settings.custom_relay_url.trim().is_empty() {
-        None
-    } else {
-        Some(settings.custom_relay_url.as_str())
-    };
-    let endpoint = net_tune::bind_ephemeral_endpoint(
-        settings.lan_only,
-        custom_relay,
-        engine.force_local_test,
-        Vec::new(),
-    )
-    .await?;
-
-    let res = fetch_manifest_over_endpoint(
-        &endpoint,
-        &ticket,
-        crypto_opt.as_ref(),
-        settings.lan_only,
-        engine.force_local_test,
-    )
-    .await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.close()).await;
-    let manifest = res?;
-
+fn build_collection_preview(
+    ticket_text: &str,
+    ticket: &TossTicket,
+    manifest: Manifest,
+) -> TossResult<CollectionPreview> {
     if manifest.protocol_version != PROTOCOL_VERSION {
         return Err(TossError::protocol_mismatch(format!(
             "manifest version {} != {PROTOCOL_VERSION}",
@@ -1168,15 +1318,78 @@ pub async fn preview_ticket(
     })
 }
 
-pub async fn fetch_manifest_over_endpoint(
-    endpoint: &Endpoint,
+async fn close_endpoint_cleanly(conn: Option<&Connection>, endpoint: &Endpoint) {
+    if let Some(c) = conn {
+        c.close(0u32.into(), b"done");
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.close()).await;
+}
+
+pub async fn preview_ticket(
+    engine: &TossEngine,
+    ticket_text: &str,
+    password: Option<String>,
+) -> TossResult<CollectionPreview> {
+    let trimmed_ticket = ticket_text.trim().to_string();
+    let ticket = TossTicket::decode(&trimmed_ticket)?;
+    let trimmed_pw = password
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if ticket.locked && trimmed_pw.is_none() {
+        return Ok(CollectionPreview {
+            ticket: trimmed_ticket,
+            display_name: String::new(),
+            extra_count: 0,
+            is_folder: false,
+            total_files: 0,
+            total_bytes: 0,
+            items: Vec::new(),
+            locked: true,
+            unlocked: false,
+        });
+    }
+
+    let crypto_opt = derive_session_crypto(&ticket, trimmed_pw).await?;
+    let settings = engine.db.settings()?;
+    let custom_relay = if settings.custom_relay_url.trim().is_empty() {
+        None
+    } else {
+        Some(settings.custom_relay_url.as_str())
+    };
+    let endpoint = net_tune::bind_ephemeral_endpoint(
+        settings.lan_only,
+        custom_relay,
+        engine.force_local_test,
+        Vec::new(),
+    )
+    .await?;
+
+    let res = fetch_manifest_over_endpoint(
+        &endpoint,
+        &ticket,
+        crypto_opt.as_deref(),
+        settings.lan_only,
+        engine.force_local_test,
+    )
+    .await;
+    close_endpoint_cleanly(None, &endpoint).await;
+    let manifest = res?;
+
+    let preview = build_collection_preview(&trimmed_ticket, &ticket, manifest)?;
+    engine.cache_preview(
+        trimmed_ticket,
+        crypto_opt.as_deref().map(SessionCrypto::auth_proof),
+        preview.clone(),
+    );
+    Ok(preview)
+}
+
+pub async fn fetch_manifest_on_connection(
+    conn: &Connection,
     ticket: &TossTicket,
     crypto: Option<&SessionCrypto>,
-    lan_only: bool,
-    force_local_test: bool,
 ) -> TossResult<Manifest> {
-    let conn = connect_to_peer(endpoint, ticket, lan_only, force_local_test, false).await?;
-
     let (mut send, mut recv) = conn
         .open_bi()
         .await
@@ -1204,6 +1417,19 @@ pub async fn fetch_manifest_over_endpoint(
     Ok(manifest)
 }
 
+pub async fn fetch_manifest_over_endpoint(
+    endpoint: &Endpoint,
+    ticket: &TossTicket,
+    crypto: Option<&SessionCrypto>,
+    lan_only: bool,
+    force_local_test: bool,
+) -> TossResult<Manifest> {
+    let conn = connect_to_peer(endpoint, ticket, lan_only, force_local_test, false).await?;
+    let res = fetch_manifest_on_connection(&conn, ticket, crypto).await;
+    conn.close(0u32.into(), b"done");
+    res
+}
+
 pub async fn start_receive(
     engine: &Arc<TossEngine>,
     ticket_text: String,
@@ -1221,7 +1447,7 @@ pub async fn start_receive(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (id, ticket, items, crypto_opt) = if let Some(existing) = transfer_id {
+    let (id, ticket, items, crypto_opt, initial_conn) = if let Some(existing) = transfer_id {
         if engine.is_receive_active(&existing) {
             return Ok(existing);
         }
@@ -1243,21 +1469,7 @@ pub async fn start_receive(
         if items.is_empty() {
             return Err(TossError::FileNotFound);
         }
-        let crypto_opt = if ticket.locked {
-            let pw = trimmed_pw.ok_or(TossError::PasswordRequired)?;
-            let pw_zero = Zeroizing::new(pw);
-            let sid = ticket.session_id;
-            let salt = ticket.salt;
-            let nonce = ticket.base_nonce;
-            let derived = tokio::task::spawn_blocking(move || {
-                SessionCrypto::derive_from_password(&pw_zero, sid, salt, nonce)
-            })
-            .await
-            .map_err(TossError::engine)??;
-            Some(Arc::new(derived))
-        } else {
-            None
-        };
+        let crypto_opt = derive_session_crypto(&ticket, trimmed_pw).await?;
 
         let pending: u64 = items
             .iter()
@@ -1269,30 +1481,72 @@ pub async fn start_receive(
         if !settings.zero_trace {
             engine.db.update_status(&existing, ST_IN_PROGRESS)?;
         }
-        (existing, ticket, items, crypto_opt)
+        (existing, ticket, items, crypto_opt, None)
     } else {
-        let preview = preview_ticket(engine, &ticket_text, trimmed_pw.clone()).await?;
-        if preview.locked && !preview.unlocked {
+        let trimmed_ticket = ticket_text.trim().to_string();
+        let ticket = TossTicket::decode(&trimmed_ticket)?;
+        if ticket.locked && trimmed_pw.is_none() {
             return Err(TossError::PasswordRequired);
         }
-        let ticket = TossTicket::decode(&preview.ticket)?;
-        let crypto_opt = if ticket.locked {
-            let pw = trimmed_pw.ok_or(TossError::PasswordRequired)?;
-            let pw_zero = Zeroizing::new(pw);
-            let sid = ticket.session_id;
-            let salt = ticket.salt;
-            let nonce = ticket.base_nonce;
-            let derived = tokio::task::spawn_blocking(move || {
-                SessionCrypto::derive_from_password(&pw_zero, sid, salt, nonce)
-            })
-            .await
-            .map_err(TossError::engine)??;
-            Some(Arc::new(derived))
-        } else {
-            None
-        };
+        let crypto_opt = derive_session_crypto(&ticket, trimmed_pw).await?;
+        let auth_proof = crypto_opt.as_deref().map(SessionCrypto::auth_proof);
 
-        ensure_space(&dir, preview.total_bytes)?;
+        let (preview, mut initial_conn) =
+            if let Some(cached) = engine.take_cached_preview(&trimmed_ticket, auth_proof) {
+                (cached, None)
+            } else {
+                let custom_relay = if settings.custom_relay_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(settings.custom_relay_url.as_str())
+                };
+                let endpoint = net_tune::bind_ephemeral_endpoint(
+                    settings.lan_only,
+                    custom_relay,
+                    engine.force_local_test,
+                    Vec::new(),
+                )
+                .await?;
+                let conn = match connect_to_peer(
+                    &endpoint,
+                    &ticket,
+                    settings.lan_only,
+                    engine.force_local_test,
+                    false,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        close_endpoint_cleanly(None, &endpoint).await;
+                        return Err(err);
+                    }
+                };
+                let manifest =
+                    match fetch_manifest_on_connection(&conn, &ticket, crypto_opt.as_deref()).await
+                    {
+                        Ok(m) => m,
+                        Err(err) => {
+                            close_endpoint_cleanly(Some(&conn), &endpoint).await;
+                            return Err(err);
+                        }
+                    };
+                let preview = match build_collection_preview(&trimmed_ticket, &ticket, manifest) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        close_endpoint_cleanly(Some(&conn), &endpoint).await;
+                        return Err(err);
+                    }
+                };
+                (preview, Some((endpoint, conn)))
+            };
+
+        if let Err(err) = ensure_space(&dir, preview.total_bytes) {
+            if let Some((ep, conn)) = initial_conn.take() {
+                close_endpoint_cleanly(Some(&conn), &ep).await;
+            }
+            return Err(err);
+        }
         let id = Uuid::new_v4().to_string();
         let salt_hex = if ticket.locked {
             HEXUPPER.encode(&ticket.salt)
@@ -1324,16 +1578,29 @@ pub async fn start_receive(
                 locked: ticket.locked,
                 owner_instance: engine.instance_id.clone(),
             };
-            engine.db.insert_transfer(&record)?;
-            engine.db.insert_items_full(
-                &id,
-                &preview.items,
-                None,
-                &salt_hex,
-                &nonce_hex,
-                IT_PENDING,
-            )?;
-            engine.db.items(&id)?
+            let db_res = engine
+                .db
+                .insert_transfer(&record)
+                .and_then(|()| {
+                    engine.db.insert_items_full(
+                        &id,
+                        &preview.items,
+                        None,
+                        &salt_hex,
+                        &nonce_hex,
+                        IT_PENDING,
+                    )
+                })
+                .and_then(|()| engine.db.items(&id));
+            match db_res {
+                Ok(rows) => rows,
+                Err(err) => {
+                    if let Some((ep, conn)) = initial_conn.take() {
+                        close_endpoint_cleanly(Some(&conn), &ep).await;
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             preview
                 .items
@@ -1358,7 +1625,7 @@ pub async fn start_receive(
                 })
                 .collect()
         };
-        (id, ticket, items, crypto_opt)
+        (id, ticket, items, crypto_opt, initial_conn)
     };
 
     let token = CancellationToken::new();
@@ -1385,6 +1652,7 @@ pub async fn start_receive(
             settings.lan_only,
             custom_relay,
             settings.zero_trace,
+            initial_conn,
             task_token,
             task_reason,
         )
@@ -1434,7 +1702,7 @@ pub async fn pause_transfer(engine: &TossEngine, transfer_id: &str) -> TossResul
     Ok(())
 }
 
-pub async fn resume_send(engine: &TossEngine, transfer_id: &str) -> TossResult<()> {
+pub async fn resume_send(engine: &Arc<TossEngine>, transfer_id: &str) -> TossResult<()> {
     let resumed_evt = {
         let sessions = match engine.send_sessions.lock() {
             Ok(guard) => guard,
@@ -1454,7 +1722,14 @@ pub async fn resume_send(engine: &TossEngine, transfer_id: &str) -> TossResult<(
         }
     };
     let Some(maybe_evt) = resumed_evt else {
-        return Err(TossError::FileNotFound);
+        // The share is not live (the app was closed): bring it back online from disk.
+        let row = engine
+            .db
+            .resumable_sends()?
+            .into_iter()
+            .find(|r| r.transfer_id == transfer_id)
+            .ok_or(TossError::FileNotFound)?;
+        return restore_one_send(engine, row).await;
     };
     if let Some(evt) = maybe_evt {
         engine.emit_progress(evt);
@@ -1481,6 +1756,7 @@ pub async fn cancel(engine: &TossEngine, transfer_id: &str) -> TossResult<()> {
             None
         }
     };
+    let _ = engine.db.delete_send_resume(transfer_id);
     if let Some(ep) = send_session_ep {
         let _ = tokio::time::timeout(Duration::from_millis(600), ep.close()).await;
         if let Ok(Some(record)) = engine.db.transfer(transfer_id) {

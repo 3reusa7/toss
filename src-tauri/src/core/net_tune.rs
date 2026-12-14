@@ -1,4 +1,8 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use iroh::{
     address_lookup::AddrFilter,
@@ -8,11 +12,18 @@ use iroh::{
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use noq_proto::congestion::CubicConfig;
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio_util::sync::CancellationToken;
 
 use crate::core::error::{TossError, TossResult};
 
-/// 64 MiB per-stream receive window, 128 MiB connection receive window, 64 MiB send window.
-const STREAM_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
+/// 2 MiB per-stream receive window, 128 MiB connection receive window, 64 MiB send window.
+///
+/// The QUIC stack aborts the whole connection ("too many gaps in stream buffer") once a
+/// single stream holds more than 1024 disjoint out-of-order spans. With a 64 MiB window,
+/// scattered loss on a busy link easily crosses that and drops every transfer mid-way.
+/// 2 MiB keeps the worst case (alternating loss, ~1200-byte packets) under ~900 spans;
+/// throughput comes from running several streams in parallel instead.
+const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 const CONNECTION_RECEIVE_WINDOW: u32 = 128 * 1024 * 1024;
 const SEND_WINDOW: u64 = 64 * 1024 * 1024;
 
@@ -84,10 +95,36 @@ pub fn parse_custom_relay_url(raw: &str) -> TossResult<Option<RelayUrl>> {
     Ok(Some(parsed))
 }
 
+/// Waits briefly for UDP NAT hole-punching to upgrade from Relay to Direct/Local before bulk transfer.
+pub async fn wait_for_direct_path(
+    connection: &Connection,
+    max_wait: Duration,
+    token: &CancellationToken,
+) -> ConnectionMode {
+    let initial = classify_connection_mode(connection);
+    if !initial.is_relay() {
+        return initial;
+    }
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if Instant::now() >= deadline {
+            return classify_connection_mode(connection);
+        }
+        tokio::select! {
+            _ = token.cancelled() => return classify_connection_mode(connection),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        let current = classify_connection_mode(connection);
+        if !current.is_relay() {
+            return current;
+        }
+    }
+}
+
 /// Builds a high-BDP QUIC transport configuration using CUBIC, PMTUD, and UDP GSO.
 pub fn build_transport_config() -> QuicTransportConfig {
     let mut cubic = CubicConfig::default();
-    cubic.initial_window(64 * 1024);
+    cubic.initial_window(512 * 1024);
     QuicTransportConfig::builder()
         .congestion_controller_factory(Arc::new(cubic))
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
@@ -95,6 +132,7 @@ pub fn build_transport_config() -> QuicTransportConfig {
         .send_window(SEND_WINDOW)
         .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
         .enable_segmentation_offload(true)
+        .keep_alive_interval(std::time::Duration::from_secs(5))
         .max_concurrent_bidi_streams(VarInt::from_u32(128))
         .build()
 }
@@ -129,7 +167,20 @@ pub async fn bind_ephemeral_endpoint(
     force_local_test: bool,
     alpns: Vec<Vec<u8>>,
 ) -> TossResult<Endpoint> {
-    let secret = SecretKey::generate();
+    bind_endpoint_with_key(SecretKey::generate(), lan_only, custom_relay_url, force_local_test, alpns)
+        .await
+}
+
+/// Binds an endpoint with a caller-supplied identity. A sender persists this key so that,
+/// after the app restarts, its share comes back under the same EndpointId and the old ticket
+/// still reaches it.
+pub async fn bind_endpoint_with_key(
+    secret: SecretKey,
+    lan_only: bool,
+    custom_relay_url: Option<&str>,
+    force_local_test: bool,
+    alpns: Vec<Vec<u8>>,
+) -> TossResult<Endpoint> {
     let transport = build_transport_config();
 
     if force_local_test {

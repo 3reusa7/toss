@@ -38,6 +38,17 @@ impl SessionCrypto {
         salt: [u8; SALT_LEN],
         base_nonce: [u8; BASE_NONCE_LEN],
     ) -> TossResult<Self> {
+        Self::derive_with_master(password, session_id, salt, base_nonce).map(|(c, _)| c)
+    }
+
+    /// Like [`Self::derive_from_password`] but also returns the Argon2id master key so a
+    /// sender can persist it locally and resume the same locked share after a restart.
+    pub fn derive_with_master(
+        password: &Zeroizing<String>,
+        session_id: [u8; 16],
+        salt: [u8; SALT_LEN],
+        base_nonce: [u8; BASE_NONCE_LEN],
+    ) -> TossResult<(Self, Zeroizing<[u8; 32]>)> {
         if password.is_empty() {
             return Err(TossError::PasswordRequired);
         }
@@ -49,17 +60,27 @@ impl SessionCrypto {
         argon
             .hash_password_into(password.as_bytes(), &salt, &mut *master)
             .map_err(|e| TossError::engine(format!("argon2 kdf: {e}")))?;
+        let crypto = Self::from_master(&master, session_id, salt, base_nonce);
+        Ok((crypto, master))
+    }
 
-        let manifest_key = Zeroizing::new(blake3::derive_key("toss-v1-manifest-key", &*master));
-        let chunk_key = Zeroizing::new(blake3::derive_key("toss-v1-chunk-key", &*master));
-        let verify_key = Zeroizing::new(blake3::derive_key("toss-v1-verify-key", &*master));
+    /// Rebuilds session keys from a previously derived Argon2id master key.
+    pub fn from_master(
+        master: &[u8; 32],
+        session_id: [u8; 16],
+        salt: [u8; SALT_LEN],
+        base_nonce: [u8; BASE_NONCE_LEN],
+    ) -> Self {
+        let manifest_key = Zeroizing::new(blake3::derive_key("toss-v1-manifest-key", master));
+        let chunk_key = Zeroizing::new(blake3::derive_key("toss-v1-chunk-key", master));
+        let verify_key = Zeroizing::new(blake3::derive_key("toss-v1-verify-key", master));
 
         let mut auth_ctx = [0u8; 29];
         auth_ctx[..13].copy_from_slice(b"toss-v1-auth:");
         auth_ctx[13..].copy_from_slice(&session_id);
-        let auth_proof = Zeroizing::new(*blake3::keyed_hash(&master, &auth_ctx).as_bytes());
+        let auth_proof = Zeroizing::new(*blake3::keyed_hash(master, &auth_ctx).as_bytes());
 
-        Ok(Self {
+        Self {
             session_id,
             salt,
             base_nonce,
@@ -67,7 +88,7 @@ impl SessionCrypto {
             chunk_key,
             verify_key,
             auth_proof,
-        })
+        }
     }
 
     pub fn auth_proof(&self) -> [u8; 32] {
