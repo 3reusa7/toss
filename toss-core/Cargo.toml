@@ -1,0 +1,29 @@
+[package]
+name = "toss-core"
+version = "2.0.0"
+description = "Toss v2 Turbo shared P2P QUIC file transfer engine (Desktop + Android)"
+edition = "2021"
+rust-version = "1.91"
+
+[dependencies]
+blake3 = "1"
+bs58 = "0.5"
+data-encoding = "2"
+fs4 = "1"
+futures-util = "0.3"
+getrandom = "0.4"
+iroh = "1"
+iroh-mdns-address-lookup = "0.6"
+noq-proto = "1.7"
+postcard = { version = "1", features = ["use-std"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "io-util", "net"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "io-util", "net", "test-util"] }

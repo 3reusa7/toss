@@ -3,7 +3,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce, Tag,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::core::error::{TossError, TossResult};
 
@@ -19,8 +19,8 @@ pub fn random_bytes<const N: usize>() -> TossResult<[u8; N]> {
 }
 
 /// Ephemeral session key material derived from an optional user passphrase via Argon2id.
-/// Zeroized automatically on drop.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// Precomputes and caches the AES-256-GCM key schedules; key material is zeroized on drop.
+#[derive(Clone, ZeroizeOnDrop)]
 pub struct SessionCrypto {
     session_id: [u8; 16],
     salt: [u8; SALT_LEN],
@@ -29,6 +29,20 @@ pub struct SessionCrypto {
     chunk_key: Zeroizing<[u8; 32]>,
     verify_key: Zeroizing<[u8; 32]>,
     auth_proof: Zeroizing<[u8; 32]>,
+    #[zeroize(skip)]
+    manifest_cipher: Aes256Gcm,
+    #[zeroize(skip)]
+    chunk_cipher: Aes256Gcm,
+    #[zeroize(skip)]
+    verify_cipher: Aes256Gcm,
+}
+
+impl std::fmt::Debug for SessionCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCrypto")
+            .field("session_id", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionCrypto {
@@ -80,6 +94,13 @@ impl SessionCrypto {
         auth_ctx[13..].copy_from_slice(&session_id);
         let auth_proof = Zeroizing::new(*blake3::keyed_hash(master, &auth_ctx).as_bytes());
 
+        let manifest_cipher =
+            Aes256Gcm::new_from_slice(&*manifest_key).expect("32-byte key is valid AES-256");
+        let chunk_cipher =
+            Aes256Gcm::new_from_slice(&*chunk_key).expect("32-byte key is valid AES-256");
+        let verify_cipher =
+            Aes256Gcm::new_from_slice(&*verify_key).expect("32-byte key is valid AES-256");
+
         Self {
             session_id,
             salt,
@@ -88,6 +109,9 @@ impl SessionCrypto {
             chunk_key,
             verify_key,
             auth_proof,
+            manifest_cipher,
+            chunk_cipher,
+            verify_cipher,
         }
     }
 
@@ -134,13 +158,12 @@ impl SessionCrypto {
         is_final: bool,
         buf: &mut [u8],
     ) -> TossResult<[u8; AEAD_TAG_LEN]> {
-        let cipher = Aes256Gcm::new_from_slice(&*self.chunk_key)
-            .map_err(|_| TossError::engine("aes key init"))?;
         let nonce = Nonce::from(self.chunk_nonce(file_index, chunk_index));
         let len = u32::try_from(buf.len())
             .map_err(|_| TossError::chunk_corrupted("chunk length exceeds u32"))?;
         let aad = self.chunk_aad(file_index, chunk_index, is_final, len);
-        let tag = cipher
+        let tag = self
+            .chunk_cipher
             .encrypt_inout_detached(&nonce, &aad, InOutBuf::from(buf))
             .map_err(|_| TossError::engine("chunk encrypt"))?;
         Ok(tag.into())
@@ -154,14 +177,12 @@ impl SessionCrypto {
         buf: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> TossResult<()> {
-        let cipher = Aes256Gcm::new_from_slice(&*self.chunk_key)
-            .map_err(|_| TossError::engine("aes key init"))?;
         let nonce = Nonce::from(self.chunk_nonce(file_index, chunk_index));
         let len = u32::try_from(buf.len())
             .map_err(|_| TossError::chunk_corrupted("chunk length exceeds u32"))?;
         let aad = self.chunk_aad(file_index, chunk_index, is_final, len);
         let tag_arr = Tag::from(*tag);
-        cipher
+        self.chunk_cipher
             .decrypt_inout_detached(&nonce, &aad, InOutBuf::from(buf), &tag_arr)
             .map_err(|_| {
                 TossError::chunk_corrupted(format!(
@@ -171,14 +192,13 @@ impl SessionCrypto {
     }
 
     pub fn encrypt_manifest(&self, plaintext: &[u8]) -> TossResult<Vec<u8>> {
-        let cipher = Aes256Gcm::new_from_slice(&*self.manifest_key)
-            .map_err(|_| TossError::engine("aes key init"))?;
         let nonce = Nonce::from(self.base_nonce);
         let mut aad = [0u8; 24];
         aad[..16].copy_from_slice(&self.session_id);
         aad[16..].copy_from_slice(b"manifest");
         let mut buf = plaintext.to_vec();
-        let tag = cipher
+        let tag = self
+            .manifest_cipher
             .encrypt_inout_detached(&nonce, &aad, InOutBuf::from(buf.as_mut_slice()))
             .map_err(|_| TossError::engine("manifest encrypt"))?;
         buf.extend_from_slice(tag.as_slice());
@@ -193,14 +213,12 @@ impl SessionCrypto {
         let mut buf = sealed[..split].to_vec();
         let mut tag_bytes = [0u8; AEAD_TAG_LEN];
         tag_bytes.copy_from_slice(&sealed[split..]);
-        let cipher = Aes256Gcm::new_from_slice(&*self.manifest_key)
-            .map_err(|_| TossError::engine("aes key init"))?;
         let nonce = Nonce::from(self.base_nonce);
         let mut aad = [0u8; 24];
         aad[..16].copy_from_slice(&self.session_id);
         aad[16..].copy_from_slice(b"manifest");
         let tag = Tag::from(tag_bytes);
-        cipher
+        self.manifest_cipher
             .decrypt_inout_detached(&nonce, &aad, InOutBuf::from(buf.as_mut_slice()), &tag)
             .map_err(|_| TossError::WrongPassword)?;
         Ok(buf)
@@ -212,12 +230,11 @@ impl SessionCrypto {
         chunk_index: u64,
         hash: &[u8; 32],
     ) -> TossResult<[u8; 48]> {
-        let cipher = Aes256Gcm::new_from_slice(&*self.verify_key)
-            .map_err(|_| TossError::engine("aes key init"))?;
         let nonce = Nonce::from(self.chunk_nonce(file_index, chunk_index));
         let aad = self.chunk_aad(file_index, chunk_index, false, 32);
         let mut buf = *hash;
-        let tag = cipher
+        let tag = self
+            .verify_cipher
             .encrypt_inout_detached(&nonce, &aad, InOutBuf::from(buf.as_mut_slice()))
             .map_err(|_| TossError::engine("verify encrypt"))?;
         let mut out = [0u8; 48];
@@ -235,8 +252,6 @@ impl SessionCrypto {
         if sealed.len() != 48 {
             return Err(TossError::protocol_mismatch("invalid sealed verify hash length"));
         }
-        let cipher = Aes256Gcm::new_from_slice(&*self.verify_key)
-            .map_err(|_| TossError::engine("aes key init"))?;
         let nonce = Nonce::from(self.chunk_nonce(file_index, chunk_index));
         let aad = self.chunk_aad(file_index, chunk_index, false, 32);
         let mut buf = [0u8; 32];
@@ -244,7 +259,7 @@ impl SessionCrypto {
         let mut tag_bytes = [0u8; AEAD_TAG_LEN];
         tag_bytes.copy_from_slice(&sealed[32..]);
         let tag = Tag::from(tag_bytes);
-        cipher
+        self.verify_cipher
             .decrypt_inout_detached(&nonce, &aad, InOutBuf::from(buf.as_mut_slice()), &tag)
             .map_err(|_| {
                 TossError::chunk_corrupted(format!(

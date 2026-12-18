@@ -15,17 +15,20 @@ use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub mod adaptive_cc;
 pub mod buf_pool;
 pub mod db;
 pub mod display;
 pub mod error;
 pub mod log;
+pub mod net_diag;
 pub mod net_tune;
 pub mod protocol;
 pub mod security;
 pub mod session;
 pub mod sleep_prevent;
 pub mod transfer;
+pub mod v2_bridge;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +45,7 @@ pub const EVENT_STAGING_PROGRESS: &str = "toss://staging-progress";
 pub const EVENT_FILE_READY: &str = "toss://file-ready";
 pub const EVENT_DONE: &str = "toss://transfer-done";
 pub const EVENT_ERROR: &str = "toss://transfer-error";
+pub const EVENT_NET_DIAGNOSTICS: &str = "toss://net-diagnostics";
 
 pub const DIR_SEND: &str = "SEND";
 pub const DIR_RECEIVE: &str = "RECEIVE";
@@ -132,6 +136,8 @@ pub struct ProgressEvent {
     pub is_relay: bool,
     pub connection_mode: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +216,7 @@ pub trait EventSink: Send + Sync {
     fn emit_file_ready(&self, payload: FileReadyEvent);
     fn emit_done(&self, payload: TransferDoneEvent);
     fn emit_error(&self, payload: TransferErrorEvent);
+    fn emit_net_diagnostics(&self, _payload: net_diag::NetDiagnosticsSnapshot) {}
 }
 
 pub struct ActiveReceiveTask {
@@ -224,6 +231,7 @@ pub struct ActiveSendHandle {
     pub paused_notify: Arc<Notify>,
     pub revoked: Arc<AtomicBool>,
     pub endpoint: Endpoint,
+    pub link_hints: Arc<net_diag::AdaptiveLinkHints>,
     pub progress: Arc<Mutex<ActiveSendProgress>>,
     #[cfg(test)]
     pub served_chunks_log: Arc<Mutex<Vec<(u32, u64)>>>,
@@ -398,6 +406,7 @@ impl ActiveSendProgress {
             is_relay: resolved_mode.is_relay(),
             connection_mode: resolved_mode.as_str().to_string(),
             state: state.to_string(),
+            rtt_ms: None,
         })
     }
 }
@@ -434,6 +443,21 @@ struct CachedPreview {
     auth_proof: Option<[u8; 32]>,
     cached_at: Instant,
     preview: CollectionPreview,
+    conn: Option<(Endpoint, iroh::endpoint::Connection)>,
+}
+
+fn close_preview_conn_bg(conn: Option<(Endpoint, iroh::endpoint::Connection)>) {
+    let Some((ep, c)) = conn else {
+        return;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            c.close(0u32.into(), b"preview-closed");
+            let _ = tokio::time::timeout(Duration::from_millis(800), ep.close()).await;
+        });
+    } else {
+        c.close(0u32.into(), b"preview-closed");
+    }
 }
 
 pub struct TossEngine {
@@ -446,6 +470,8 @@ pub struct TossEngine {
     pub receive_tasks: Mutex<HashMap<String, ActiveReceiveTask>>,
     pub send_sessions: Mutex<HashMap<String, ActiveSendHandle>>,
     preview_cache: Mutex<Option<CachedPreview>>,
+    pub net_diagnostics: Mutex<HashMap<String, net_diag::NetDiagnosticsSnapshot>>,
+    pub v2: v2_bridge::TossV2Bridge,
     pub force_local_test: bool,
     _instance_lock: Mutex<Option<InstanceLockGuard>>,
 }
@@ -485,16 +511,20 @@ impl TossEngine {
             net_tune::probe_udp_socket_buffers();
         }
 
+        let v2 = v2_bridge::TossV2Bridge::init(&data_dir)?;
+
         Ok(Self {
             instance_id,
             sink,
             db: Arc::new(db),
             app_data_dir: data_dir,
-            chunk_pool: buf_pool::BufferPool::new(protocol::CHUNK_SIZE, 32),
+            chunk_pool: buf_pool::BufferPool::new(protocol::CHUNK_SIZE, 96),
             write_pool: buf_pool::BufferPool::new(4 * 1024 * 1024, 4),
             receive_tasks: Mutex::new(HashMap::new()),
             send_sessions: Mutex::new(HashMap::new()),
             preview_cache: Mutex::new(None),
+            net_diagnostics: Mutex::new(HashMap::new()),
+            v2,
             force_local_test,
             _instance_lock: Mutex::new(Some(InstanceLockGuard {
                 _file: lock_file,
@@ -508,37 +538,83 @@ impl TossEngine {
         ticket: String,
         auth_proof: Option<[u8; 32]>,
         preview: CollectionPreview,
+        conn: Option<(Endpoint, iroh::endpoint::Connection)>,
     ) {
-        let mut guard = match self.preview_cache.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let prev = {
+            let mut guard = match self.preview_cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.replace(CachedPreview {
+                ticket,
+                auth_proof,
+                cached_at: Instant::now(),
+                preview,
+                conn,
+            })
         };
-        *guard = Some(CachedPreview {
-            ticket,
-            auth_proof,
-            cached_at: Instant::now(),
-            preview,
-        });
+        if let Some(old) = prev {
+            close_preview_conn_bg(old.conn);
+        }
     }
 
     pub fn take_cached_preview(
         &self,
         ticket: &str,
         auth_proof: Option<[u8; 32]>,
-    ) -> Option<CollectionPreview> {
-        let mut guard = match self.preview_cache.lock() {
+    ) -> Option<(
+        CollectionPreview,
+        Option<(Endpoint, iroh::endpoint::Connection)>,
+    )> {
+        let mut stale = None;
+        let out = {
+            let mut guard = match self.preview_cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let matches = guard.as_ref().is_some_and(|entry| {
+                entry.ticket == ticket
+                    && entry.auth_proof == auth_proof
+                    && entry.cached_at.elapsed() < Duration::from_secs(60)
+            });
+            if matches {
+                guard.take().map(|entry| (entry.preview, entry.conn))
+            } else {
+                if guard
+                    .as_ref()
+                    .is_some_and(|entry| entry.cached_at.elapsed() >= Duration::from_secs(60))
+                {
+                    stale = guard.take().and_then(|e| e.conn);
+                }
+                None
+            }
+        };
+        close_preview_conn_bg(stale);
+        out
+    }
+
+    pub fn record_net_diagnostics(&self, snap: net_diag::NetDiagnosticsSnapshot) {
+        {
+            let mut guard = match self.net_diagnostics.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.insert(snap.transfer_id.clone(), snap.clone());
+        }
+        self.sink.emit_net_diagnostics(snap);
+    }
+
+    pub fn get_net_diagnostics(
+        &self,
+        transfer_id: Option<&str>,
+    ) -> Vec<net_diag::NetDiagnosticsSnapshot> {
+        let guard = match self.net_diagnostics.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let matches = guard.as_ref().is_some_and(|entry| {
-            entry.ticket == ticket
-                && entry.auth_proof == auth_proof
-                && entry.cached_at.elapsed() < Duration::from_secs(120)
-        });
-        if matches {
-            guard.take().map(|entry| entry.preview)
-        } else {
-            None
+        match transfer_id {
+            Some(id) => guard.get(id).cloned().into_iter().collect(),
+            None => guard.values().cloned().collect(),
         }
     }
 
@@ -597,6 +673,9 @@ impl TossEngine {
             Err(poisoned) => poisoned.into_inner(),
         };
         tasks.remove(id);
+        if let Ok(mut diag) = self.net_diagnostics.lock() {
+            diag.remove(id);
+        }
     }
 
     pub fn is_receive_active(&self, id: &str) -> bool {
@@ -655,7 +734,7 @@ impl TossEngine {
             Ok(guard) => !guard.is_empty(),
             Err(poisoned) => !poisoned.into_inner().is_empty(),
         };
-        sends || recvs
+        sends || recvs || self.v2.has_active()
     }
 
     pub fn finish_send_session(&self, id: &str) {
@@ -664,9 +743,13 @@ impl TossEngine {
             Err(poisoned) => poisoned.into_inner(),
         };
         sessions.remove(id);
+        if let Ok(mut diag) = self.net_diagnostics.lock() {
+            diag.remove(id);
+        }
     }
 
     pub async fn shutdown(&self) {
+        self.v2.shutdown().await;
         let recv_drained: Vec<ActiveReceiveTask> = {
             let mut tasks = match self.receive_tasks.lock() {
                 Ok(guard) => guard,
@@ -720,8 +803,19 @@ impl TossEngine {
         let _ = self
             .db
             .recover_stale_transfers_with_live_check(|inst| inst != my_id);
-        if let Ok(mut guard) = self.preview_cache.lock() {
-            guard.take();
+        let prev_cached = if let Ok(mut guard) = self.preview_cache.lock() {
+            guard.take()
+        } else {
+            None
+        };
+        if let Some(prev) = prev_cached {
+            if let Some((ep, conn)) = prev.conn {
+                conn.close(0u32.into(), b"shutdown");
+                let _ = tokio::time::timeout(Duration::from_millis(800), ep.close()).await;
+            }
+        }
+        if let Ok(mut guard) = self.net_diagnostics.lock() {
+            guard.clear();
         }
         if let Ok(mut guard) = self._instance_lock.lock() {
             guard.take();
@@ -731,6 +825,13 @@ impl TossEngine {
 
 /// Default save folder, used when the user has not chosen one yet.
 pub fn default_download_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let pub_toss = PathBuf::from("/storage/emulated/0/Download/Toss");
+        if std::fs::create_dir_all(&pub_toss).is_ok() {
+            return pub_toss;
+        }
+    }
     dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))

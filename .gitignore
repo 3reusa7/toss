@@ -1,7 +1,14 @@
 node_modules/
 dist/
 src-tauri/target/
+target/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/app/src/main/jniLibs/
+src-tauri/gen/android/local.properties
 release/
+release_v0.1.1/
 release_prev/
 relase/
 .env

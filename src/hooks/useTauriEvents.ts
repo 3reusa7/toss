@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
   FileReadyEvent,
+  NetDiagnosticsSnapshot,
   ProgressEvent,
   SendPrepEvent,
   TransferDoneEvent,
@@ -14,6 +15,7 @@ interface Handlers {
   onFileReady: (event: FileReadyEvent) => void;
   onDone: (event: TransferDoneEvent) => void;
   onError: (event: TransferErrorEvent) => void;
+  onNetDiagnostics?: (event: NetDiagnosticsSnapshot) => void;
 }
 
 export function useTauriEvents(handlers: Handlers) {
@@ -28,6 +30,9 @@ export function useTauriEvents(handlers: Handlers) {
         listen<FileReadyEvent>("toss://file-ready", (event) => handlers.onFileReady(event.payload)),
         listen<TransferDoneEvent>("toss://transfer-done", (event) => handlers.onDone(event.payload)),
         listen<TransferErrorEvent>("toss://transfer-error", (event) => handlers.onError(event.payload)),
+        listen<NetDiagnosticsSnapshot>("toss://net-diagnostics", (event) =>
+          handlers.onNetDiagnostics?.(event.payload),
+        ),
       ]);
       if (cancelled) {
         disposers.forEach((dispose) => dispose());

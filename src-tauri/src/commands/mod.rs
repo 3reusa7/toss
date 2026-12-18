@@ -20,7 +20,17 @@ pub async fn start_send(
     password: Option<String>,
 ) -> AppResult<SendSession> {
     let engine = state.inner().clone();
-    session::start_send(&engine, paths, password).await
+    engine
+        .v2
+        .start_send(
+            &engine.db,
+            &engine.sink,
+            &engine.instance_id,
+            engine.force_local_test,
+            paths,
+            password,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -38,6 +48,9 @@ pub async fn resume_send(state: EngineState<'_>, transfer_id: String) -> AppResu
 #[tauri::command]
 pub async fn cancel_transfer(state: EngineState<'_>, transfer_id: String) -> AppResult<()> {
     let engine = state.inner().clone();
+    if engine.v2.cancel(&engine.db, &transfer_id).await {
+        return Ok(());
+    }
     session::cancel(engine.as_ref(), &transfer_id).await
 }
 
@@ -48,7 +61,10 @@ pub async fn preview_ticket(
     password: Option<String>,
 ) -> AppResult<CollectionPreview> {
     let engine = state.inner().clone();
-    session::preview_ticket(engine.as_ref(), &ticket, password).await
+    engine
+        .v2
+        .preview_ticket(&engine.db, engine.force_local_test, &ticket, password.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -60,7 +76,19 @@ pub async fn start_receive(
     password: Option<String>,
 ) -> AppResult<String> {
     let engine = state.inner().clone();
-    session::start_receive(&engine, ticket, target_dir, transfer_id, password).await
+    engine
+        .v2
+        .start_receive(
+            engine.db.clone(),
+            engine.sink.clone(),
+            engine.instance_id.clone(),
+            engine.force_local_test,
+            ticket,
+            target_dir,
+            transfer_id,
+            password,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -89,23 +117,31 @@ async fn open_path_inner(target: PathBuf) -> AppResult<()> {
     if !fs_target.exists() {
         return Err(AppError::FileNotFound);
     }
-    tokio::task::spawn_blocking(move || -> AppResult<()> {
-        #[cfg(target_os = "windows")]
-        if fs_target.is_file() && security::is_high_risk_executable(&fs_target) {
-            return reveal_in_explorer(&target);
-        }
-
-        if let Err(first_err) = opener::open(&fs_target) {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        tracing::info!("open_path requested on mobile for {}", fs_target.display());
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
             #[cfg(target_os = "windows")]
-            if fs_target.is_file() {
+            if fs_target.is_file() && security::is_high_risk_executable(&fs_target) {
                 return reveal_in_explorer(&target);
             }
-            return Err(AppError::engine(first_err));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(AppError::engine)?
+
+            if let Err(first_err) = opener::open(&fs_target) {
+                #[cfg(target_os = "windows")]
+                if fs_target.is_file() {
+                    return reveal_in_explorer(&target);
+                }
+                return Err(AppError::engine(first_err));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(AppError::engine)?
+    }
 }
 
 #[tauri::command]
@@ -184,4 +220,13 @@ pub async fn update_settings(state: EngineState<'_>, settings: AppSettings) -> A
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_net_diagnostics(
+    state: EngineState<'_>,
+    transfer_id: Option<String>,
+) -> AppResult<Vec<crate::core::net_diag::NetDiagnosticsSnapshot>> {
+    let engine = state.inner().clone();
+    Ok(engine.get_net_diagnostics(transfer_id.as_deref()))
 }

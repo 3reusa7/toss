@@ -67,6 +67,16 @@ impl BufferPool {
             pool: self.inner.clone(),
         }
     }
+
+    /// Shrinks idle pooled buffers down to at most `max_keep` allocations so memory returns promptly.
+    pub fn trim_to(&self, max_keep: usize) {
+        if let Ok(mut guard) = self.inner.free.lock() {
+            if guard.len() > max_keep {
+                guard.truncate(max_keep);
+                guard.shrink_to_fit();
+            }
+        }
+    }
 }
 
 /// RAII pooled buffer that returns its backing `Vec<u8>` to the pool on drop.

@@ -59,6 +59,7 @@ export interface ProgressEvent {
   is_relay: boolean;
   connection_mode?: ConnectionMode;
   state: "ACTIVE" | "RECONNECTING" | "PAUSED";
+  rtt_ms?: number | null;
 }
 
 export interface FileReadyEvent {
@@ -115,4 +116,41 @@ export interface ReadyFile {
   relative_path: string;
   full_path: string;
   index: number;
+}
+
+export interface PathChangeRecord {
+  timestamp_ms: number;
+  from_mode: ConnectionMode;
+  to_mode: ConnectionMode;
+  reason: string;
+  rtt_ms: number | null;
+}
+
+export type NetBottleneck =
+  | "none"
+  | "packet_loss"
+  | "relay_throttled"
+  | "high_rtt"
+  | "congestion"
+  | "disk_io"
+  | "connecting";
+
+export interface NetDiagnosticsSnapshot {
+  transfer_id: string;
+  connection_mode: ConnectionMode;
+  ip_version: "IPv4" | "IPv6" | "Relay" | "Unknown";
+  speed_bps: number;
+  rtt_ms: number | null;
+  min_rtt_ms: number | null;
+  jitter_ms: number | null;
+  loss_pct: number | null;
+  retransmitted_bytes: number;
+  cwnd_bytes: number | null;
+  bw_estimate_bps: number | null;
+  current_mtu: number | null;
+  bottleneck: NetBottleneck;
+  relay_rate_limited: boolean;
+  active_streams: number;
+  path_changes: PathChangeRecord[];
+  updated_at_ms: number;
 }

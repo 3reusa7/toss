@@ -25,7 +25,8 @@ use crate::core::{
     db::{ItemRow, SendResumeRow, TransferRow},
     display::{self, DisplayInfo},
     error::{TossError, TossResult},
-    net_tune,
+    net_diag::{AdaptiveLinkHints, PathMonitor},
+    net_tune::{self, ConnectionMode},
     protocol::{
         self, chunk_count_for_size, compute_chunk_tree_eof, compute_fast_fingerprint,
         compute_metadata_fingerprint, read_ack, read_packed_batch_request, read_request, write_ack,
@@ -238,6 +239,7 @@ pub async fn stage_files_for_send(
 
 struct SendSessionState {
     engine: Arc<TossEngine>,
+    endpoint: Endpoint,
     transfer_id: String,
     session_id: [u8; 16],
     manifest_bytes: Vec<u8>,
@@ -249,6 +251,7 @@ struct SendSessionState {
     paused_notify: Arc<Notify>,
     revoked: Arc<AtomicBool>,
     token: CancellationToken,
+    link_hints: Arc<AdaptiveLinkHints>,
     progress: Arc<Mutex<ActiveSendProgress>>,
     #[cfg(test)]
     served_chunks_log: Arc<Mutex<Vec<(u32, u64)>>>,
@@ -319,7 +322,7 @@ pub async fn start_send(
     .await?;
 
     if !settings.lan_only && !engine.force_local_test {
-        let _ = tokio::time::timeout(Duration::from_millis(1500), endpoint.online()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(4000), endpoint.online()).await;
     }
 
     let ticket = TossTicket {
@@ -432,8 +435,14 @@ fn launch_send_session(
     #[cfg(test)]
     let test_chunk_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
+    let link_hints = Arc::new(AdaptiveLinkHints::new(if settings.lan_only {
+        ConnectionMode::Local
+    } else {
+        ConnectionMode::Direct
+    }));
     let state = Arc::new(SendSessionState {
         engine: engine.clone(),
+        endpoint: endpoint.clone(),
         transfer_id: transfer_id.clone(),
         session_id,
         manifest_bytes,
@@ -445,6 +454,7 @@ fn launch_send_session(
         paused_notify: paused_notify.clone(),
         revoked: revoked.clone(),
         token: token.clone(),
+        link_hints: link_hints.clone(),
         progress: progress.clone(),
         #[cfg(test)]
         served_chunks_log: served_chunks_log.clone(),
@@ -465,6 +475,7 @@ fn launch_send_session(
             paused_notify,
             revoked,
             endpoint,
+            link_hints,
             progress,
             #[cfg(test)]
             served_chunks_log,
@@ -646,10 +657,22 @@ async fn serve_send_session(endpoint: Endpoint, state: Arc<SendSessionState>) {
         }
     }
     let _ = tokio::time::timeout(Duration::from_millis(800), endpoint.close()).await;
+    state.engine.chunk_pool.trim_to(16);
     state.engine.finish_send_session(&state.transfer_id);
 }
 
 async fn handle_sender_connection(conn: Connection, state: Arc<SendSessionState>) {
+    let initial_mode = net_tune::classify_connection_mode(&conn);
+    state.link_hints.set_mode(initial_mode);
+    let mon_token = state.token.child_token();
+    let mon_handle = PathMonitor::spawn(
+        state.engine.clone(),
+        state.transfer_id.clone(),
+        state.endpoint.clone(),
+        conn.clone(),
+        state.link_hints.clone(),
+        mon_token.clone(),
+    );
     loop {
         let (send, recv) = tokio::select! {
             _ = state.token.cancelled() => break,
@@ -666,10 +689,12 @@ async fn handle_sender_connection(conn: Connection, state: Arc<SendSessionState>
             }
         });
     }
+    mon_token.cancel();
+    let _ = mon_handle.await;
 }
 
 async fn handle_wire_request(
-    conn: Connection,
+    _conn: Connection,
     mut send: SendStream,
     mut recv: RecvStream,
     state: Arc<SendSessionState>,
@@ -783,7 +808,7 @@ async fn handle_wire_request(
                     buf: PooledBuf,
                 }
 
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<TossResult<OutChunk>>(16);
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<TossResult<OutChunk>>(24);
                 let path = entry.source_path.clone();
                 let size = entry.size;
                 let crypto = state.crypto.clone();
@@ -931,13 +956,14 @@ async fn handle_wire_request(
                         }
                     }
 
-                    let mode = net_tune::classify_connection_mode(&conn);
+                    let mode = state.link_hints.mode();
                     let evt = if let Ok(mut prog) = state.progress.lock() {
                         prog.on_chunk_sent(file_index, payload_len, mode, false)
                     } else {
                         None
                     };
                     if let Some(payload) = evt {
+                        state.link_hints.set_speed_bps(payload.speed_bps);
                         state.engine.emit_progress(payload);
                     }
                 }
@@ -1148,13 +1174,14 @@ async fn handle_wire_request(
                 let _ = reader_task.await;
 
                 if !sent_progress.is_empty() {
-                    let mode = net_tune::classify_connection_mode(&conn);
+                    let mode = state.link_hints.mode();
                     let evt = if let Ok(mut prog) = state.progress.lock() {
                         prog.on_batch_sent(&sent_progress, mode)
                     } else {
                         None
                     };
                     if let Some(payload) = evt {
+                        state.link_hints.set_speed_bps(payload.speed_bps);
                         state.engine.emit_progress(payload);
                     }
                 }
@@ -1179,7 +1206,7 @@ async fn handle_wire_request(
                     .set_items_status(&state.transfer_id, IT_COMPLETED);
             }
 
-            let mode = net_tune::classify_connection_mode(&conn);
+            let mode = state.link_hints.mode();
             if let Ok(mut prog) = state.progress.lock() {
                 prog.sent_bytes = prog.total_bytes;
                 prog.current_done = prog.current_size;
@@ -1365,7 +1392,7 @@ pub async fn preview_ticket(
     )
     .await?;
 
-    let res = fetch_manifest_over_endpoint(
+    let res = connect_and_fetch_manifest_over_endpoint(
         &endpoint,
         &ticket,
         crypto_opt.as_deref(),
@@ -1373,14 +1400,26 @@ pub async fn preview_ticket(
         engine.force_local_test,
     )
     .await;
-    close_endpoint_cleanly(None, &endpoint).await;
-    let manifest = res?;
+    let (conn, manifest) = match res {
+        Ok(pair) => pair,
+        Err(err) => {
+            close_endpoint_cleanly(None, &endpoint).await;
+            return Err(err);
+        }
+    };
 
-    let preview = build_collection_preview(&trimmed_ticket, &ticket, manifest)?;
+    let preview = match build_collection_preview(&trimmed_ticket, &ticket, manifest) {
+        Ok(p) => p,
+        Err(err) => {
+            close_endpoint_cleanly(Some(&conn), &endpoint).await;
+            return Err(err);
+        }
+    };
     engine.cache_preview(
         trimmed_ticket,
         crypto_opt.as_deref().map(SessionCrypto::auth_proof),
         preview.clone(),
+        Some((endpoint, conn)),
     );
     Ok(preview)
 }
@@ -1417,6 +1456,23 @@ pub async fn fetch_manifest_on_connection(
     Ok(manifest)
 }
 
+pub async fn connect_and_fetch_manifest_over_endpoint(
+    endpoint: &Endpoint,
+    ticket: &TossTicket,
+    crypto: Option<&SessionCrypto>,
+    lan_only: bool,
+    force_local_test: bool,
+) -> TossResult<(Connection, Manifest)> {
+    let conn = connect_to_peer(endpoint, ticket, lan_only, force_local_test, false).await?;
+    match fetch_manifest_on_connection(&conn, ticket, crypto).await {
+        Ok(manifest) => Ok((conn, manifest)),
+        Err(err) => {
+            conn.close(0u32.into(), b"manifest-err");
+            Err(err)
+        }
+    }
+}
+
 pub async fn fetch_manifest_over_endpoint(
     endpoint: &Endpoint,
     ticket: &TossTicket,
@@ -1424,10 +1480,11 @@ pub async fn fetch_manifest_over_endpoint(
     lan_only: bool,
     force_local_test: bool,
 ) -> TossResult<Manifest> {
-    let conn = connect_to_peer(endpoint, ticket, lan_only, force_local_test, false).await?;
-    let res = fetch_manifest_on_connection(&conn, ticket, crypto).await;
+    let (conn, manifest) =
+        connect_and_fetch_manifest_over_endpoint(endpoint, ticket, crypto, lan_only, force_local_test)
+            .await?;
     conn.close(0u32.into(), b"done");
-    res
+    Ok(manifest)
 }
 
 pub async fn start_receive(
@@ -1492,8 +1549,8 @@ pub async fn start_receive(
         let auth_proof = crypto_opt.as_deref().map(SessionCrypto::auth_proof);
 
         let (preview, mut initial_conn) =
-            if let Some(cached) = engine.take_cached_preview(&trimmed_ticket, auth_proof) {
-                (cached, None)
+            if let Some((cached, cached_conn)) = engine.take_cached_preview(&trimmed_ticket, auth_proof) {
+                (cached, cached_conn)
             } else {
                 let custom_relay = if settings.custom_relay_url.trim().is_empty() {
                     None
@@ -1678,7 +1735,7 @@ pub async fn pause_transfer(engine: &TossEngine, transfer_id: &str) -> TossResul
                 .progress
                 .lock()
                 .ok()
-                .and_then(|mut prog| prog.build_event(true, net_tune::ConnectionMode::Local, STATE_PAUSED));
+                .and_then(|mut prog| prog.build_event(true, session.link_hints.mode(), STATE_PAUSED));
             Some(evt)
         } else {
             None
@@ -1715,7 +1772,7 @@ pub async fn resume_send(engine: &Arc<TossEngine>, transfer_id: &str) -> TossRes
                 .progress
                 .lock()
                 .ok()
-                .and_then(|mut prog| prog.build_event(true, net_tune::ConnectionMode::Local, STATE_ACTIVE));
+                .and_then(|mut prog| prog.build_event(true, session.link_hints.mode(), STATE_ACTIVE));
             Some(evt)
         } else {
             None

@@ -1,5 +1,11 @@
-import { useEffect, useRef } from "react";
-import type { CollectionPreview, ProgressEvent, ReadyFile } from "../types/toss";
+import { useEffect, useRef, useState } from "react";
+import type {
+  CollectionPreview,
+  NetDiagnosticsSnapshot,
+  ProgressEvent,
+  ReadyFile,
+} from "../types/toss";
+import { NetDiagnosticsPanel } from "./NetDiagnosticsPanel";
 import { useI18n } from "../i18n";
 import {
   baseName,
@@ -12,6 +18,8 @@ import {
 import { HandButton } from "./ui/HandButton";
 import { HandCard } from "./ui/HandCard";
 import { HandProgressBar } from "./ui/HandProgressBar";
+import { LivePathBadge } from "./ui/LivePathBadge";
+import { QrScannerModal } from "./ui/QrScannerModal";
 import {
   FolderDoneArt,
   FolderReceiveArt,
@@ -40,6 +48,7 @@ interface Props {
   password: string;
   preview: CollectionPreview | null;
   progress: ProgressEvent | null;
+  diagnostics: NetDiagnosticsSnapshot | null;
   readyFiles: ReadyFile[];
   targetDir: string;
   paused: boolean;
@@ -48,7 +57,7 @@ interface Props {
   onTicketChange: (value: string) => void;
   onPasswordChange: (value: string) => void;
   onPaste: () => void;
-  onPreview: () => void;
+  onPreview: (ticketOverride?: string) => void;
   onUnlock: () => void;
   onCancelPassword: () => void;
   onPickFolder: () => void;
@@ -70,6 +79,7 @@ export function ReceiveView({
   password,
   preview,
   progress,
+  diagnostics,
   readyFiles,
   targetDir,
   paused,
@@ -93,6 +103,7 @@ export function ReceiveView({
 }: Props) {
   const { t, formatFileCount, formatTransferTitle } = useI18n();
   const inputRef = useRef<HTMLInputElement>(null);
+  const [qrOpen, setQrOpen] = useState(false);
   const passwordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -291,16 +302,26 @@ export function ReceiveView({
             <HandProgressBar percent={totalPercent} tone={isAmber ? "amber" : "sage"} />
           </div>
 
-          <div className="mt-2.5 flex items-center justify-between text-[12px] text-text-secondary">
+          <div className="mt-2.5 flex items-center justify-between gap-2 text-[12px] text-text-secondary">
             <span className={`ltr-num tabular-nums ${isAmber ? "text-amber" : "text-sage"}`} dir="ltr">
               {formatPercent(totalPercent)}
             </span>
             <span className="ltr-num tabular-nums" dir="ltr">
               {formatBytes(progress.bytes_done)} / {formatBytes(progress.total_bytes)}
             </span>
-            <span className="ltr-num tabular-nums" dir="ltr">
-              {formatSpeed(progress.speed_bps)}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="ltr-num tabular-nums" dir="ltr">
+                {formatSpeed(progress.speed_bps)}
+              </span>
+              <LivePathBadge
+                mode={
+                  isReconnecting
+                    ? "RECONNECTING"
+                    : progress.connection_mode ?? (progress.is_relay ? "RELAY" : "DIRECT")
+                }
+                rttMs={progress.rtt_ms ?? diagnostics?.rtt_ms ?? null}
+              />
+            </div>
           </div>
 
           <div
@@ -403,6 +424,16 @@ export function ReceiveView({
               {baseName(targetDir)}
             </span>
           </div>
+
+          <NetDiagnosticsPanel
+            diagnostics={diagnostics}
+            fallbackSpeedBps={progress.speed_bps}
+            fallbackMode={
+              isReconnecting
+                ? "RECONNECTING"
+                : progress.connection_mode ?? (progress.is_relay ? "RELAY" : "DIRECT")
+            }
+          />
         </HandCard>
         {error && (
           <div className="mt-3 text-center">
@@ -539,17 +570,34 @@ export function ReceiveView({
             className="min-w-0 flex-1 bg-transparent text-left font-num text-[11.5px] text-text-primary outline-none ltr:placeholder:text-left rtl:placeholder:text-right placeholder:font-sans placeholder:text-text-secondary/40"
           />
         </div>
-        <div className="mt-4 flex justify-center">
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
           <HandButton
-            onClick={onPreview}
+            onClick={() => onPreview()}
             loading={busy}
             disabled={ticket.trim().length < 8}
             icon={<IconReceive size={16} />}
-            className="min-w-[160px]"
+            className="min-w-[148px]"
           >
             {t("receive.receiveBtn")}
           </HandButton>
+          <HandButton
+            variant="ghost"
+            onClick={() => setQrOpen(true)}
+            disabled={busy}
+            className="min-w-[120px]"
+          >
+            {t("receive.scanQr")}
+          </HandButton>
         </div>
+        <QrScannerModal
+          open={qrOpen}
+          onClose={() => setQrOpen(false)}
+          onScan={(scanned) => {
+            setQrOpen(false);
+            onTicketChange(scanned);
+            onPreview(scanned);
+          }}
+        />
         {error && <p className="mt-3 text-center text-xs text-danger">{error}</p>}
       </div>
     </div>

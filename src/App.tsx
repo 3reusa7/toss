@@ -8,6 +8,7 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
+import { MobileBottomNav, MobileHeader } from "./components/MobileNav";
 import { SendView } from "./components/SendView";
 import { ReceiveView, type ReceivePhase } from "./components/ReceiveView";
 import { ArchiveView } from "./components/ArchiveView";
@@ -26,6 +27,7 @@ import type {
   ArchiveRecord,
   CollectionPreview,
   FileReadyEvent,
+  NetDiagnosticsSnapshot,
   ProgressEvent,
   ReadyFile,
   SendPrepEvent,
@@ -77,6 +79,7 @@ export default function App() {
   const [resumeTransferId, setResumeTransferId] = useState<string | null>(null);
   const [preview, setPreview] = useState<CollectionPreview | null>(null);
   const [recvProgress, setRecvProgress] = useState<ProgressEvent | null>(null);
+  const [netDiagnostics, setNetDiagnostics] = useState<Record<string, NetDiagnosticsSnapshot>>({});
   const [readyFiles, setReadyFiles] = useState<ReadyFile[]>([]);
   const [paused, setPaused] = useState(false);
 
@@ -199,6 +202,7 @@ export default function App() {
   }, []);
 
   const resetReceive = useCallback(() => {
+    const prevId = recvIdRef.current;
     recvIdRef.current = null;
     setResumeTransferId(null);
     setRecvPhase("idle");
@@ -206,6 +210,14 @@ export default function App() {
     setTicket("");
     setRecvPassword("");
     setRecvProgress(null);
+    if (prevId) {
+      setNetDiagnostics((prev) => {
+        if (!(prevId in prev)) return prev;
+        const next = { ...prev };
+        delete next[prevId];
+        return next;
+      });
+    }
     clearReadyFiles();
     setPaused(false);
     setErrorPayload(null);
@@ -280,12 +292,24 @@ export default function App() {
           setSendPaused(false);
           setSendPassword("");
           setSendLockOpen(false);
+          setNetDiagnostics((prev) => {
+            if (!(event.transfer_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[event.transfer_id];
+            return next;
+          });
           void refreshArchive();
         } else if (event.status === "CANCELED") {
           sendIdRef.current = null;
           setSendSession(null);
           setSendProgress(null);
           setSendPaused(false);
+          setNetDiagnostics((prev) => {
+            if (!(event.transfer_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[event.transfer_id];
+            return next;
+          });
           void refreshArchive();
         }
       }
@@ -307,7 +331,14 @@ export default function App() {
     [refreshArchive],
   );
 
-  useTauriEvents({ onProgress, onSendPrep, onFileReady, onDone, onError });
+  const onNetDiagnostics = useCallback((snap: NetDiagnosticsSnapshot) => {
+    setNetDiagnostics((prev) => ({
+      ...prev,
+      [snap.transfer_id]: snap,
+    }));
+  }, []);
+
+  useTauriEvents({ onProgress, onSendPrep, onFileReady, onDone, onError, onNetDiagnostics });
 
   const writeTicketWithAutoClear = useCallback(async (ticketText: string) => {
     await writeText(ticketText);
@@ -475,8 +506,8 @@ export default function App() {
   }, []);
 
   const previewTicket = useCallback(
-    async (pwOverride?: string) => {
-      const value = ticket.trim();
+    async (pwOverride?: string, ticketOverride?: string) => {
+      const value = (ticketOverride ?? ticket).trim();
       if (value.length < 8) return;
       setErrorPayload(null);
       setBusy("preview");
@@ -811,24 +842,33 @@ export default function App() {
   return (
     <div dir={dir} className="flex h-full w-full flex-col overflow-hidden bg-ink-canvas">
       <SketchFilterDefs />
-      <Titlebar
-        title={t(viewTitleKeys[view])}
-        maximized={maximized}
-        onToggleMaximize={() => void toggleMaximize()}
+      <div className="hidden md:block">
+        <Titlebar
+          title={t(viewTitleKeys[view])}
+          maximized={maximized}
+          onToggleMaximize={() => void toggleMaximize()}
+        />
+      </div>
+      <MobileHeader
+        onOpenSettings={() => changeView("settings")}
+        settingsActive={view === "settings"}
       />
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar
-          view={view}
-          onChange={changeView}
-          onHeaderDoubleClick={() => void toggleMaximize()}
-        />
+        <div className="hidden h-full md:flex">
+          <Sidebar
+            view={view}
+            onChange={changeView}
+            onHeaderDoubleClick={() => void toggleMaximize()}
+          />
+        </div>
 
-        <main className="flex min-w-0 flex-1 flex-col pt-4">
-          <section className="min-h-0 flex-1 overflow-hidden px-6 pb-6 pt-2">
+        <main className="flex min-w-0 flex-1 flex-col pt-3 md:pt-4">
+          <section className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-1 md:overflow-hidden md:px-6 md:pb-6 md:pt-2">
           {view === "send" && (
             <SendView
               session={sendSession}
               progress={sendProgress}
+              diagnostics={sendSession ? (netDiagnostics[sendSession.transfer_id] ?? null) : null}
               prep={sendPrep}
               busy={busy === "send"}
               dragging={dragging}
@@ -860,6 +900,7 @@ export default function App() {
               password={recvPassword}
               preview={preview}
               progress={recvProgress}
+              diagnostics={recvIdRef.current ? (netDiagnostics[recvIdRef.current] ?? null) : null}
               readyFiles={readyFiles}
               targetDir={targetDir}
               paused={paused}
@@ -868,7 +909,7 @@ export default function App() {
               onTicketChange={setTicket}
               onPasswordChange={setRecvPassword}
               onPaste={() => void pasteTicket()}
-              onPreview={() => void previewTicket()}
+              onPreview={(ticketOverride) => void previewTicket(undefined, ticketOverride)}
               onUnlock={() => void unlockAndProceed()}
               onCancelPassword={resetReceive}
               onPickFolder={() => void pickTargetDir()}
@@ -924,6 +965,7 @@ export default function App() {
           </section>
         </main>
       </div>
+      <MobileBottomNav view={view} onChange={changeView} />
     </div>
   );
 }

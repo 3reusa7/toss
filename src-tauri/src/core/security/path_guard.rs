@@ -1,10 +1,10 @@
 use std::{
     collections::{BTreeSet, HashSet},
-    ffi::OsString,
-    fs::OpenOptions,
-    io::Write,
     path::{Path, PathBuf},
 };
+
+#[cfg(target_os = "windows")]
+use std::{ffi::OsString, fs::OpenOptions, io::Write};
 
 use crate::core::error::{TossError, TossResult};
 

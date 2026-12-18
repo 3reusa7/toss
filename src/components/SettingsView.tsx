@@ -95,6 +95,7 @@ export function SettingsView({
   const [langOpen, setLangOpen] = useState(false);
   const [langQuery, setLangQuery] = useState("");
   const [relayDraft, setRelayDraft] = useState(customRelayUrl);
+  const [relayOpen, setRelayOpen] = useState(() => Boolean(customRelayUrl.trim()));
   const pickerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -333,35 +334,46 @@ export function SettingsView({
           <ToggleRow label={t("settings.zeroTrace")} checked={zeroTrace} onToggle={onToggleZeroTrace} />
 
           <div className="py-3.5">
-            <div className="mb-2 text-sm font-bold text-text-primary">
-              {t("settings.customRelayUrl")}
-            </div>
-            <div className="flex items-center gap-2.5">
-              <input
-                type="url"
-                value={relayDraft}
-                onChange={(e) => setRelayDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !busy) {
-                    e.preventDefault();
-                    onSaveCustomRelay(relayDraft.trim());
-                  }
-                }}
-                placeholder={t("settings.customRelayPlaceholder")}
-                dir="ltr"
-                spellCheck={false}
-                className="min-w-0 flex-1 border-2 border-ink-line bg-[#141618] px-3 py-1.5 text-left font-num text-[11px] text-text-primary outline-none focus:border-sage ltr:placeholder:text-left rtl:placeholder:text-right placeholder:font-sans placeholder:text-text-secondary/45"
-                style={{ borderRadius: "11px 9px 12px 10px / 10px 12px 9px 11px" }}
+            <button
+              type="button"
+              onClick={() => setRelayOpen((v) => !v)}
+              aria-expanded={relayOpen}
+              className="flex w-full items-center justify-between gap-2 text-start text-sm font-bold text-text-primary hover:text-paper"
+            >
+              <span>{t("settings.customRelayUrl")}</span>
+              <IconChevronDown
+                size={15}
+                className={`text-text-secondary transition-transform duration-150 ${relayOpen ? "rotate-180" : ""}`}
               />
-              <HandButton
-                compact
-                variant="soft"
-                loading={busy}
-                onClick={() => onSaveCustomRelay(relayDraft.trim())}
-              >
-                {t("settings.save")}
-              </HandButton>
-            </div>
+            </button>
+            {relayOpen && (
+              <div className="mt-2.5 flex items-center gap-2.5">
+                <input
+                  type="url"
+                  value={relayDraft}
+                  onChange={(e) => setRelayDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !busy) {
+                      e.preventDefault();
+                      onSaveCustomRelay(relayDraft.trim());
+                    }
+                  }}
+                  placeholder={t("settings.customRelayPlaceholder")}
+                  dir="ltr"
+                  spellCheck={false}
+                  className="min-w-0 flex-1 border-2 border-ink-line bg-[#141618] px-3 py-1.5 text-left font-num text-[11px] text-text-primary outline-none focus:border-sage ltr:placeholder:text-left rtl:placeholder:text-right placeholder:font-sans placeholder:text-text-secondary/45"
+                  style={{ borderRadius: "11px 9px 12px 10px / 10px 12px 9px 11px" }}
+                />
+                <HandButton
+                  compact
+                  variant="soft"
+                  loading={busy}
+                  onClick={() => onSaveCustomRelay(relayDraft.trim())}
+                >
+                  {t("settings.save")}
+                </HandButton>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-4 pt-3.5">
@@ -404,7 +416,7 @@ export function SettingsView({
 
         <div className="mt-4 flex items-center justify-between border-t border-ink-line/60 pt-3">
           <span className="font-num text-[10.5px] text-text-secondary/60" dir="ltr">
-            Toss · 0.1.0
+            Toss · 0.1.1
           </span>
           {saved && (
             <span className="flex items-center gap-1 text-[11px] font-semibold text-sage">

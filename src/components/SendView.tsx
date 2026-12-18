@@ -1,4 +1,10 @@
-import type { ProgressEvent, SendPrepEvent, SendSession } from "../types/toss";
+import type {
+  NetDiagnosticsSnapshot,
+  ProgressEvent,
+  SendPrepEvent,
+  SendSession,
+} from "../types/toss";
+import { NetDiagnosticsPanel } from "./NetDiagnosticsPanel";
 import { useI18n } from "../i18n";
 import {
   formatBytes,
@@ -10,6 +16,8 @@ import {
 import { HandButton } from "./ui/HandButton";
 import { HandCard } from "./ui/HandCard";
 import { HandProgressBar } from "./ui/HandProgressBar";
+import { LivePathBadge } from "./ui/LivePathBadge";
+import { TicketQrCode } from "./ui/TicketQrCode";
 import {
   FolderDropArt,
   IconCheck,
@@ -30,6 +38,7 @@ import {
 interface Props {
   session: SendSession | null;
   progress: ProgressEvent | null;
+  diagnostics: NetDiagnosticsSnapshot | null;
   prep: SendPrepEvent | null;
   busy: boolean;
   dragging: boolean;
@@ -53,6 +62,7 @@ const MAX_SEND_LIST = 50;
 export function SendView({
   session,
   progress,
+  diagnostics,
   prep,
   busy,
   dragging,
@@ -298,16 +308,26 @@ export function SendView({
           <HandProgressBar percent={totalPercent} tone={isPaused ? "amber" : "sage"} />
         </div>
 
-        <div className="mt-2.5 flex items-center justify-between text-[12px] text-text-secondary">
+        <div className="mt-2.5 flex items-center justify-between gap-2 text-[12px] text-text-secondary">
           <span className={`ltr-num tabular-nums ${isPaused ? "text-amber" : "text-sage"}`} dir="ltr">
             {formatPercent(totalPercent)}
           </span>
           <span className="ltr-num tabular-nums" dir="ltr">
             {formatBytes(progress?.bytes_done ?? 0)} / {formatBytes(session.total_bytes)}
           </span>
-          <span className="ltr-num tabular-nums" dir="ltr">
-            {formatSpeed(progress?.speed_bps ?? 0)}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span className="ltr-num tabular-nums" dir="ltr">
+              {formatSpeed(progress?.speed_bps ?? 0)}
+            </span>
+            <LivePathBadge
+              mode={
+                session.lan_only
+                  ? "LOCAL"
+                  : progress?.connection_mode ?? (progress?.is_relay ? "RELAY" : "DIRECT")
+              }
+              rttMs={progress?.rtt_ms ?? diagnostics?.rtt_ms ?? null}
+            />
+          </div>
         </div>
 
         {!isSingle && (
@@ -340,49 +360,52 @@ export function SendView({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={onCopy}
-          aria-label={t("send.copyCode")}
-          title={copied ? t("send.copiedTitle") : t("send.copyCodeTitle")}
-          className="mt-4 flex w-full items-center gap-2.5 border-2 px-3 py-2 text-start ink-hover hover:border-sage active:translate-x-[1px] active:translate-y-[1px]"
-          style={{
-            borderColor: copied ? "#52A68E" : "#2E3338",
-            borderRadius: "11px 9px 12px 10px / 10px 12px 9px 11px",
-            background: copied ? "rgba(82,166,142,0.08)" : "#141618",
-          }}
-        >
-          <span
-            className={[
-              "flex h-7 w-7 shrink-0 items-center justify-center transition-transform duration-150",
-              copied ? "scale-110 text-sage" : "text-sage",
-            ].join(" ")}
+        <div className="mt-4 flex flex-wrap items-center gap-3 sm:flex-nowrap">
+          <TicketQrCode ticket={session.ticket} size={92} />
+          <button
+            type="button"
+            onClick={onCopy}
+            aria-label={t("send.copyCode")}
+            title={copied ? t("send.copiedTitle") : t("send.copyCodeTitle")}
+            className="flex min-w-0 flex-1 items-center gap-2.5 border-2 px-3 py-2 text-start ink-hover hover:border-sage active:translate-x-[1px] active:translate-y-[1px]"
+            style={{
+              borderColor: copied ? "#52A68E" : "#2E3338",
+              borderRadius: "11px 9px 12px 10px / 10px 12px 9px 11px",
+              background: copied ? "rgba(82,166,142,0.08)" : "#141618",
+            }}
           >
-            {copied ? <IconCheck size={17} /> : <IconCopy size={16} />}
-          </span>
-          <span
-            className="ltr-num min-w-0 flex-1 truncate text-left font-mono text-[11.5px] text-paper/90"
-            dir="ltr"
-            title={session.ticket}
-          >
-            {session.ticket}
-          </span>
-          <span
-            className={[
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors",
-              copied ? "bg-sage/20 text-sage-soft" : "text-sage",
-            ].join(" ")}
-          >
-            {copied ? (
-              <>
-                <span>{t("send.copied")}</span>
-                <IconCheck size={12} />
-              </>
-            ) : (
-              t("send.copyCode")
-            )}
-          </span>
-        </button>
+            <span
+              className={[
+                "flex h-7 w-7 shrink-0 items-center justify-center transition-transform duration-150",
+                copied ? "scale-110 text-sage" : "text-sage",
+              ].join(" ")}
+            >
+              {copied ? <IconCheck size={17} /> : <IconCopy size={16} />}
+            </span>
+            <span
+              className="ltr-num min-w-0 flex-1 truncate text-left font-mono text-[11.5px] text-paper/90"
+              dir="ltr"
+              title={session.ticket}
+            >
+              {session.ticket}
+            </span>
+            <span
+              className={[
+                "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors",
+                copied ? "bg-sage/20 text-sage-soft" : "text-sage",
+              ].join(" ")}
+            >
+              {copied ? (
+                <>
+                  <span>{t("send.copied")}</span>
+                  <IconCheck size={12} />
+                </>
+              ) : (
+                t("send.copyCode")
+              )}
+            </span>
+          </button>
+        </div>
 
         <div className="mt-2.5 flex items-center justify-between px-0.5">
           <span className="flex items-center gap-1.5 text-[10.5px] text-text-secondary/75">
@@ -409,6 +432,18 @@ export function SendView({
               : `1 / ${formatCount(session.total_files)}`}
           </span>
         </div>
+
+        {(progress || diagnostics) && (
+          <NetDiagnosticsPanel
+            diagnostics={diagnostics}
+            fallbackSpeedBps={progress?.speed_bps ?? 0}
+            fallbackMode={
+              session.lan_only
+                ? "LOCAL"
+                : progress?.connection_mode ?? (progress?.is_relay ? "RELAY" : "DIRECT")
+            }
+          />
+        )}
       </HandCard>
 
       {error && <p className="mt-3 text-xs text-danger">{error}</p>}
