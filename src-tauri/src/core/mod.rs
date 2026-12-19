@@ -507,6 +507,22 @@ impl TossEngine {
             });
         }
 
+        #[cfg(target_os = "android")]
+        {
+            if let Ok(mut s) = db.settings() {
+                let cur = PathBuf::from(s.download_dir.trim());
+                let cur_bad = s.download_dir.trim().is_empty()
+                    || s.download_dir.trim() == "."
+                    || std::fs::create_dir_all(&cur).is_err();
+                if cur_bad {
+                    let safe = data_dir.join("Downloads");
+                    let _ = std::fs::create_dir_all(&safe);
+                    s.download_dir = safe.to_string_lossy().to_string();
+                    let _ = db.update_settings(&s);
+                }
+            }
+        }
+
         if !force_local_test {
             net_tune::probe_udp_socket_buffers();
         }
@@ -829,7 +845,11 @@ pub fn default_download_dir() -> PathBuf {
     {
         let pub_toss = PathBuf::from("/storage/emulated/0/Download/Toss");
         if std::fs::create_dir_all(&pub_toss).is_ok() {
-            return pub_toss;
+            let probe = pub_toss.join(".toss_probe");
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return pub_toss;
+            }
         }
     }
     dirs::download_dir()

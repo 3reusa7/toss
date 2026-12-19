@@ -109,26 +109,44 @@ export default function App() {
   }, [sendPassword]);
 
   const toggleMaximize = useCallback(async () => {
-    const win = getCurrentWindow();
-    await win.toggleMaximize();
-    setMaximized(await win.isMaximized());
+    try {
+      const win = getCurrentWindow();
+      await win.toggleMaximize();
+      setMaximized(await win.isMaximized());
+    } catch {
+      // Ignored on mobile platforms without desktop window controls.
+    }
   }, []);
 
   useEffect(() => {
-    const win = getCurrentWindow();
     let disposed = false;
     let unlisten: UnlistenFn | null = null;
-    void win.isMaximized().then((val) => {
-      if (!disposed) setMaximized(val);
-    });
-    void win
-      .onResized(async () => {
-        if (!disposed) setMaximized(await win.isMaximized());
-      })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      });
+    try {
+      const win = getCurrentWindow();
+      void win
+        .isMaximized()
+        .then((val) => {
+          if (!disposed) setMaximized(val);
+        })
+        .catch(() => undefined);
+      void win
+        .onResized(async () => {
+          if (!disposed) {
+            try {
+              setMaximized(await win.isMaximized());
+            } catch {
+              // Ignored on mobile.
+            }
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => undefined);
+    } catch {
+      // Ignored on mobile platforms.
+    }
     return () => {
       disposed = true;
       unlisten?.();
@@ -404,22 +422,26 @@ export default function App() {
     let disposed = false;
     let unlisten: UnlistenFn | null = null;
     const attach = async () => {
-      const dispose = await getCurrentWebview().onDragDropEvent((event) => {
-        if (event.payload.type === "over" || event.payload.type === "enter") {
-          setDragging(true);
-        } else if (event.payload.type === "drop") {
-          setDragging(false);
-          const paths = event.payload.paths;
-          if (paths && paths.length > 0) void startSend(paths);
-        } else {
-          setDragging(false);
+      try {
+        const dispose = await getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === "over" || event.payload.type === "enter") {
+            setDragging(true);
+          } else if (event.payload.type === "drop") {
+            setDragging(false);
+            const paths = event.payload.paths;
+            if (paths && paths.length > 0) void startSend(paths);
+          } else {
+            setDragging(false);
+          }
+        });
+        if (disposed) {
+          dispose();
+          return;
         }
-      });
-      if (disposed) {
-        dispose();
-        return;
+        unlisten = dispose;
+      } catch {
+        // Drag-and-drop listeners are desktop-only.
       }
-      unlisten = dispose;
     };
     void attach();
     return () => {

@@ -39,8 +39,12 @@ android {
             }
         }
         getByName("release") {
-            optimization {
-               enable = true
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            isJniDebuggable = false
+            isMinifyEnabled = false
+            packaging {
+                jniLibs.useLegacyPackaging = true
             }
             proguardFiles(
                 *fileTree(".") {

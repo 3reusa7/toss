@@ -8,27 +8,52 @@ interface HeaderProps {
   settingsActive: boolean;
 }
 
+/**
+ * Mobile top header mirroring Toss Desktop's exact hand-drawn dark sketchbook Sidebar header.
+ */
 export function MobileHeader({ onOpenSettings, settingsActive }: HeaderProps) {
   const { t } = useI18n();
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-ink-line bg-ink-outer px-4 md:hidden">
-      <div className="flex items-center gap-2">
-        <img src={logo} alt="Toss" className="h-8 w-8 shrink-0 object-contain" draggable={false} />
-        <span className="text-lg font-bold leading-none tracking-tight text-paper">Toss</span>
+    <header
+      className="flex shrink-0 items-center justify-between border-b border-ink-line bg-ink-outer px-4 pb-2.5 md:hidden"
+      style={{ paddingTop: "max(0.65rem, env(safe-area-inset-top))" }}
+    >
+      <div className="flex items-center gap-2.5 select-none">
+        <img
+          src={logo}
+          alt="Toss"
+          className="pointer-events-none h-8 w-8 shrink-0 object-contain"
+          draggable={false}
+        />
+        <span className="pointer-events-none text-[20px] font-bold leading-none tracking-tight text-paper">
+          Toss
+        </span>
       </div>
+
       <button
         type="button"
         onClick={onOpenSettings}
         aria-label={t("nav.settings")}
         className={[
-          "flex h-9 w-9 items-center justify-center border-2 ink-hover",
+          "relative flex h-10 w-10 items-center justify-center ink-hover",
           settingsActive
-            ? "border-sage bg-sage/20 text-paper"
-            : "border-ink-line bg-ink-card text-text-secondary",
+            ? "bg-sage text-paper shadow-ink"
+            : "text-text-secondary hover:bg-ink-card hover:text-text-primary",
         ].join(" ")}
-        style={{ borderRadius: "10px 8px 11px 9px / 9px 11px 8px 10px" }}
+        style={{ borderRadius: "12px 10px 13px 11px / 11px 13px 10px 12px" }}
       >
-        <IconSettings size={18} />
+        <span
+          aria-hidden
+          className="pointer-events-none absolute inset-0 border-2"
+          style={{
+            borderRadius: "12px 10px 13px 11px / 11px 13px 10px 12px",
+            borderColor: settingsActive ? "#2F7361" : "#2E3338",
+            filter: "url(#toss-ink-wobble)",
+          }}
+        />
+        <span className="relative z-10">
+          <IconSettings size={19} />
+        </span>
       </button>
     </header>
   );
@@ -45,10 +70,16 @@ const mobileTabs: Array<{ id: View; labelKey: TranslationKey; icon: () => JSX.El
   { id: "archive", labelKey: "nav.archive", icon: () => <IconArchive size={19} /> },
 ];
 
+/**
+ * Mobile bottom navigation mirroring Toss Desktop's exact Sidebar ink-wobble button style.
+ */
 export function MobileBottomNav({ view, onChange }: NavProps) {
   const { t } = useI18n();
   return (
-    <nav className="flex shrink-0 items-center justify-around border-t border-ink-line bg-ink-outer px-2 py-2 md:hidden">
+    <nav
+      className="flex shrink-0 items-center justify-around gap-2 border-t border-ink-line bg-ink-outer px-3 pt-2 md:hidden"
+      style={{ paddingBottom: "max(0.55rem, env(safe-area-inset-bottom))" }}
+    >
       {mobileTabs.map((tab) => {
         const active = view === tab.id;
         return (
@@ -57,15 +88,24 @@ export function MobileBottomNav({ view, onChange }: NavProps) {
             type="button"
             onClick={() => onChange(tab.id)}
             className={[
-              "flex min-w-[84px] flex-col items-center gap-1 border-2 px-3 py-1.5 text-[11px] font-bold ink-hover",
+              "relative flex h-12 flex-1 items-center justify-center gap-2 px-3 text-xs font-semibold ink-hover",
               active
-                ? "border-sage-deep bg-sage text-paper shadow-ink"
-                : "border-transparent text-text-secondary",
+                ? "bg-sage text-paper shadow-ink"
+                : "text-text-secondary hover:bg-ink-card hover:text-text-primary",
             ].join(" ")}
-            style={{ borderRadius: "11px 9px 12px 10px / 10px 12px 9px 11px" }}
+            style={{ borderRadius: "12px 10px 13px 11px / 11px 13px 10px 12px" }}
           >
-            {tab.icon()}
-            <span>{t(tab.labelKey)}</span>
+            <span
+              aria-hidden
+              className="pointer-events-none absolute inset-0 border-2"
+              style={{
+                borderRadius: "12px 10px 13px 11px / 11px 13px 10px 12px",
+                borderColor: active ? "#2F7361" : "transparent",
+                filter: "url(#toss-ink-wobble)",
+              }}
+            />
+            <span className="relative z-10 shrink-0">{tab.icon()}</span>
+            <span className="relative z-10 truncate">{t(tab.labelKey)}</span>
           </button>
         );
       })}

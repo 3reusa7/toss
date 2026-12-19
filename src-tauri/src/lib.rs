@@ -131,6 +131,12 @@ pub fn run() {
             )?);
             app.manage(engine.clone());
 
+            #[cfg(mobile)]
+            {
+                tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+                    .build()?;
+            }
+
             #[cfg(desktop)]
             {
                 if let Some(cfg) = app.config().app.windows.first().cloned() {
