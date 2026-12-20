@@ -1,6 +1,6 @@
 [package]
 name = "toss"
-version = "0.2.1"
+version = "0.2.2"
 description = "Toss — hand-drawn peer to peer file transfer"
 authors = ["Toss"]
 edition = "2021"

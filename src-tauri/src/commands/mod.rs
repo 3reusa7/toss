@@ -114,15 +114,31 @@ fn reveal_in_explorer(target: &std::path::Path) -> AppResult<()> {
 
 async fn open_path_inner(target: PathBuf) -> AppResult<()> {
     let fs_target = security::to_fs_path(&target);
+    #[cfg(target_os = "android")]
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::mobile::open_path(&fs_target).map_err(AppError::engine)
+        })
+        .await
+        .map_err(AppError::engine)?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        open_desktop_or_ios(fs_target, target).await
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn open_desktop_or_ios(fs_target: PathBuf, target: PathBuf) -> AppResult<()> {
     if !fs_target.exists() {
         return Err(AppError::FileNotFound);
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
         tracing::info!("open_path requested on mobile for {}", fs_target.display());
         Ok(())
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     {
         tokio::task::spawn_blocking(move || -> AppResult<()> {
             #[cfg(target_os = "windows")]

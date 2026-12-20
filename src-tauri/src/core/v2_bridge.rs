@@ -161,6 +161,9 @@ struct BridgeEventSink {
     sink: Arc<dyn EventSink>,
     completion_batcher: Option<CompletionBatcher>,
     display_name: String,
+    /// Root folder of an incoming receive (Android publishes finished files to Downloads).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    receive_root: Option<PathBuf>,
 }
 
 impl toss_core::TransferEvents for BridgeEventSink {
@@ -201,6 +204,14 @@ impl toss_core::TransferEvents for BridgeEventSink {
             .to_string();
         if let Some(ref batcher) = self.completion_batcher {
             batcher.record(event.relative_path.clone(), event.full_path.clone(), event.size);
+        }
+        #[cfg(target_os = "android")]
+        if let Some(ref root) = self.receive_root {
+            let root = root.clone();
+            let full = PathBuf::from(&event.full_path);
+            tokio::task::spawn_blocking(move || {
+                crate::mobile::publish_received_file(&root, &full);
+            });
         }
         self.sink.emit_file_ready(FileReadyEvent {
             transfer_id: event.transfer_id,
@@ -349,6 +360,7 @@ impl TossV2Bridge {
             sink: sink.clone(),
             completion_batcher: None,
             display_name: initial_name,
+            receive_root: None,
         });
 
         let sleep_guard = sleep_prevent::engage();
@@ -545,11 +557,15 @@ impl TossV2Bridge {
             sink: sink.clone(),
             completion_batcher: completion_batcher.clone(),
             display_name: String::new(),
+            receive_root: Some(target_path.clone()),
         });
         let archive = self.archive.clone();
         let receivers_map = self.receivers.clone();
         let tid_task = tid.clone();
         let zero_trace = settings.zero_trace;
+
+        #[cfg(target_os = "android")]
+        crate::mobile::start_transfer_service();
 
         tokio::spawn(async move {
             // Keeps Windows 1ms timer resolution (timeBeginPeriod(1)) & sleep inhibition active while receiving.
@@ -619,6 +635,8 @@ impl TossV2Bridge {
                     });
                 }
             }
+            #[cfg(target_os = "android")]
+            crate::mobile::stop_transfer_service();
         });
 
         Ok(tid)

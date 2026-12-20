@@ -4,6 +4,16 @@ All notable changes to **Toss** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-20
+
+### Added
+- **Android: received files now work like normal phone files.** Each finished file is copied into the public `Download/Toss/...` folder through MediaStore, so Files, Downloads and Gallery apps can open it; the private copy is removed after the copy succeeds.
+- **Android: Open button works.** Opening a received file launches the right viewer app (FileProvider), and opening a folder uses the phone's Files app.
+- **Android: foreground transfer service** now starts when receiving begins and stops when it ends.
+
+### Changed
+- Windows build now includes the Android bridge code path behind `cfg(target_os = "android")`; desktop behavior is unchanged.
+
 ## [0.2.1] - 2026-12-20
 
 ### Changed

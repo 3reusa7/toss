@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod core;
 pub mod error;
+#[cfg(target_os = "android")]
+pub mod mobile;
 
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,7 +119,10 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_clipboard_manager::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(mobile::init());
+    let builder = builder
         .setup(move |app| {
             let handle = app.handle().clone();
             let data_dir = app
