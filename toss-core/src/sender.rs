@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -14,6 +14,7 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
     Endpoint,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -21,19 +22,36 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
+    buf_pool::{BufferPool, PooledBuf},
     error::{TossError, TossResult},
     net::{
         bind_endpoint, sample_connection_telemetry, wait_endpoint_ready, NetConfig,
         ENDPOINT_READY_TIMEOUT,
     },
     protocol::{
-        chunk_len_for_index, compute_auth_mac, ct_eq_32, derive_password_key, is_meta_reparse_or_symlink,
-        random_nonce_32, random_session_id, read_postcard_frame, sanitize_rel_path,
-        write_postcard_frame, AuthResult, ClientAuth, Manifest, ManifestFile, ServerChallenge,
-        StreamHello, LARGE_CHUNK_SIZE, PROGRESS_THROTTLE_MS, PROTOCOL_VERSION,
+        chunk_count_for_size, chunk_len_for_index, compute_auth_mac, ct_eq_32, derive_password_key,
+        is_meta_reparse_or_symlink, random_nonce_32, random_session_id, read_postcard_frame,
+        sanitize_rel_path, write_postcard_frame, AuthResult, ClientAuth, Manifest, ManifestFile,
+        ServerChallenge, StreamHello, COALESCE_BUF_SIZE, LARGE_CHUNK_SIZE, MEDIUM_READ_CHUNK,
+        PROGRESS_THROTTLE_MS, PROTOCOL_VERSION, TINY_READ_THRESHOLD,
     },
     ticket::TossTicket,
 };
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const TINY_READ_WINDOW: usize = 16;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const TINY_READ_WINDOW: usize = 64;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const LARGE_READ_AHEAD: usize = 2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const LARGE_READ_AHEAD: usize = 3;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MEDIUM_READ_AHEAD: usize = 2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MEDIUM_READ_AHEAD: usize = 4;
 
 /// Real-time progress snapshot emitted at most once every 150ms.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +130,10 @@ struct SenderState {
     manifest: Manifest,
     entries_by_id: HashMap<u32, SendEntry>,
     bytes_sent: AtomicU64,
+    files_sent: AtomicUsize,
+    buf_pool_4m: BufferPool,
+    buf_pool_1m: BufferPool,
+    buf_pool_tiny: BufferPool,
     events: Arc<dyn TransferEvents>,
     cancel: CancellationToken,
 }
@@ -255,6 +277,11 @@ pub async fn start_send(
         entries_by_id.insert(entry.file_id, entry);
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (cap_4m, cap_1m, cap_tiny) = (8, 8, 32);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let (cap_4m, cap_1m, cap_tiny) = (24, 24, 128);
+
     let transfer_id = Uuid::new_v4().to_string();
     let cancel = CancellationToken::new();
     let state = Arc::new(SenderState {
@@ -264,6 +291,10 @@ pub async fn start_send(
         manifest: manifest.clone(),
         entries_by_id,
         bytes_sent: AtomicU64::new(0),
+        files_sent: AtomicUsize::new(0),
+        buf_pool_4m: BufferPool::new(LARGE_CHUNK_SIZE, cap_4m),
+        buf_pool_1m: BufferPool::new(MEDIUM_READ_CHUNK, cap_1m),
+        buf_pool_tiny: BufferPool::new(TINY_READ_THRESHOLD as usize, cap_tiny),
         events,
         cancel: cancel.clone(),
     });
@@ -338,7 +369,7 @@ async fn handle_connection(conn: Connection, state: Arc<SenderState>) -> TossRes
                         transfer_id: telem_state.transfer_id.clone(),
                         bytes_done: now_bytes,
                         total_bytes: telem_state.manifest.total_bytes,
-                        files_done: 0,
+                        files_done: telem_state.files_sent.load(Ordering::Acquire),
                         total_files: telem_state.manifest.total_files,
                         speed_bps: speed,
                         connection_type: telem.connection_type.as_str().to_string(),
@@ -350,8 +381,9 @@ async fn handle_connection(conn: Connection, state: Arc<SenderState>) -> TossRes
     });
 
     // Track whether this connection completed password auth (when locked).
-    let authenticated = Arc::new(tokio::sync::Notify::new());
-    let auth_ok = Arc::new(std::sync::atomic::AtomicBool::new(state.password_key.is_none()));
+    let auth_ok = Arc::new(std::sync::atomic::AtomicBool::new(
+        state.password_key.is_none(),
+    ));
 
     loop {
         tokio::select! {
@@ -363,7 +395,6 @@ async fn handle_connection(conn: Connection, state: Arc<SenderState>) -> TossRes
                 };
                 let st = state.clone();
                 let auth_flag = auth_ok.clone();
-                let _notify = authenticated.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_stream(send, recv, st, auth_flag).await {
                         tracing::debug!("sender stream error: {e}");
@@ -378,6 +409,42 @@ async fn handle_connection(conn: Connection, state: Arc<SenderState>) -> TossRes
     Ok(())
 }
 
+async fn write_large_chunk_frame(
+    send: &mut SendStream,
+    file_id: u32,
+    chunk_index: u64,
+    data: &[u8],
+    hash: &[u8; 32],
+) -> TossResult<()> {
+    // Framed payload: [file_id:4B][chunk_index:8B][len:4B][raw bytes][blake3:32B]
+    let mut header = [0u8; 16];
+    header[0..4].copy_from_slice(&file_id.to_le_bytes());
+    header[4..12].copy_from_slice(&chunk_index.to_le_bytes());
+    header[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    send.write_all(&header)
+        .await
+        .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+    send.write_all(data)
+        .await
+        .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+    send.write_all(hash)
+        .await
+        .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+    Ok(())
+}
+
+struct TinyReadResult {
+    file_id: u32,
+    size: u64,
+    buf: Option<PooledBuf>,
+    digest: [u8; 32],
+}
+
+enum MediumReadMsg {
+    Chunk(PooledBuf, usize),
+    Done([u8; 32]),
+}
+
 async fn handle_stream(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -386,7 +453,10 @@ async fn handle_stream(
 ) -> TossResult<()> {
     let hello: StreamHello = read_postcard_frame(&mut recv).await?;
     match hello {
-        StreamHello::Control { version, session_id } => {
+        StreamHello::Control {
+            version,
+            session_id,
+        } => {
             if version != PROTOCOL_VERSION || session_id != state.session_id {
                 let _ = write_postcard_frame(
                     &mut send,
@@ -399,7 +469,9 @@ async fn handle_stream(
                 )
                 .await;
                 let _ = send.finish();
-                return Err(TossError::ProtocolMismatch("version or session mismatch".into()));
+                return Err(TossError::ProtocolMismatch(
+                    "version or session mismatch".into(),
+                ));
             }
             let nonce = random_nonce_32()?;
             let locked = state.password_key.is_some();
@@ -465,37 +537,131 @@ async fn handle_stream(
                 TossError::ProtocolMismatch(format!("chunk {chunk_index} out of range"))
             })?;
 
-            // Read chunk and compute BLAKE3 strictly on-the-fly in blocking pool.
             let offset = chunk_index.saturating_mul(LARGE_CHUNK_SIZE as u64);
             let abs_path = entry.abs_path.clone();
-            let (data, hash) = tokio::task::spawn_blocking(move || -> TossResult<(Vec<u8>, [u8; 32])> {
-                let mut f = File::open(&abs_path)?;
-                f.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; chunk_len];
-                f.read_exact(&mut buf)?;
-                let digest = *blake3::hash(&buf).as_bytes();
-                Ok((buf, digest))
-            })
-            .await
-            .map_err(|e| TossError::TaskJoin(e.to_string()))??;
+            let pool = state.buf_pool_4m.clone();
+            let (data, hash) =
+                tokio::task::spawn_blocking(move || -> TossResult<(PooledBuf, [u8; 32])> {
+                    let mut f = File::open(&abs_path)?;
+                    f.seek(SeekFrom::Start(offset))?;
+                    let mut buf = pool.acquire_len(chunk_len);
+                    f.read_exact(&mut buf[..chunk_len])?;
+                    let digest = *blake3::hash(&buf[..chunk_len]).as_bytes();
+                    Ok((buf, digest))
+                })
+                .await
+                .map_err(|e| TossError::TaskJoin(e.to_string()))??;
 
-            // Framed payload: [file_id:4B][chunk_index:8B][len:4B][raw bytes][blake3:32B]
-            let mut header = [0u8; 16];
-            header[0..4].copy_from_slice(&file_id.to_le_bytes());
-            header[4..12].copy_from_slice(&chunk_index.to_le_bytes());
-            header[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            send.write_all(&header)
-                .await
-                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-            send.write_all(&data)
-                .await
-                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-            send.write_all(&hash)
-                .await
-                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+            write_large_chunk_frame(&mut send, file_id, chunk_index, &data[..chunk_len], &hash)
+                .await?;
+            drop(data);
             let _ = send.finish();
 
-            state.bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+            state
+                .bytes_sent
+                .fetch_add(chunk_len as u64, Ordering::Relaxed);
+            Ok(())
+        }
+        StreamHello::LargeRange {
+            session_id,
+            file_id,
+            start_chunk,
+            end_chunk,
+        } => {
+            if session_id != state.session_id || !auth_ok.load(Ordering::Acquire) {
+                return Err(TossError::WrongPassword);
+            }
+            let entry = state
+                .entries_by_id
+                .get(&file_id)
+                .ok_or_else(|| TossError::ProtocolMismatch(format!("unknown file_id {file_id}")))?
+                .clone();
+            let total_chunks = chunk_count_for_size(entry.size);
+            if start_chunk >= end_chunk || end_chunk > total_chunks {
+                return Err(TossError::ProtocolMismatch(format!(
+                    "chunk range {start_chunk}..{end_chunk} out of range (total={total_chunks})"
+                )));
+            }
+
+            // Open file ONCE and pipeline sequential reads + BLAKE3 hashing ahead of QUIC writes.
+            let (tx, mut rx) =
+                tokio::sync::mpsc::channel::<TossResult<(u64, PooledBuf, usize, [u8; 32])>>(
+                    LARGE_READ_AHEAD,
+                );
+            let abs_path = entry.abs_path.clone();
+            let file_size = entry.size;
+            let pool = state.buf_pool_4m.clone();
+            let cancel = state.cancel.clone();
+
+            let reader = tokio::task::spawn_blocking(move || {
+                let mut f = match File::open(&abs_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e.into()));
+                        return;
+                    }
+                };
+                let start_offset = start_chunk.saturating_mul(LARGE_CHUNK_SIZE as u64);
+                if let Err(e) = f.seek(SeekFrom::Start(start_offset)) {
+                    let _ = tx.blocking_send(Err(e.into()));
+                    return;
+                }
+                for chunk_idx in start_chunk..end_chunk {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let Some(chunk_len) = chunk_len_for_index(file_size, chunk_idx) else {
+                        let _ = tx.blocking_send(Err(TossError::ProtocolMismatch(format!(
+                            "chunk {chunk_idx} out of range"
+                        ))));
+                        return;
+                    };
+                    let mut buf = pool.acquire_len(chunk_len);
+                    if let Err(e) = f.read_exact(&mut buf[..chunk_len]) {
+                        let _ = tx.blocking_send(Err(e.into()));
+                        return;
+                    }
+                    let digest = *blake3::hash(&buf[..chunk_len]).as_bytes();
+                    if tx
+                        .blocking_send(Ok((chunk_idx, buf, chunk_len, digest)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+
+            let mut stream_err: Option<TossError> = None;
+            while let Some(item) = rx.recv().await {
+                if state.cancel.is_cancelled() {
+                    stream_err = Some(TossError::Canceled);
+                    break;
+                }
+                match item {
+                    Ok((chunk_idx, buf, len, digest)) => {
+                        if let Err(e) =
+                            write_large_chunk_frame(&mut send, file_id, chunk_idx, &buf[..len], &digest)
+                                .await
+                        {
+                            stream_err = Some(e);
+                            break;
+                        }
+                        drop(buf);
+                        state.bytes_sent.fetch_add(len as u64, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        stream_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            drop(rx);
+            let _ = reader.await;
+            let _ = send.finish();
+
+            if let Some(err) = stream_err {
+                return Err(err);
+            }
             Ok(())
         }
         StreamHello::SmallBatch {
@@ -505,70 +671,245 @@ async fn handle_stream(
             if session_id != state.session_id || !auth_ok.load(Ordering::Acquire) {
                 return Err(TossError::WrongPassword);
             }
-            // Zero-stall pipelining: stream every requested small file back-to-back with NO per-file ACK.
-            let mut read_buf = vec![0u8; 256 * 1024];
-            for file_id in file_ids {
+
+            let mut entries = Vec::with_capacity(file_ids.len());
+            for fid in file_ids {
+                let entry = state
+                    .entries_by_id
+                    .get(&fid)
+                    .ok_or_else(|| TossError::ProtocolMismatch(format!("unknown file_id {fid}")))?
+                    .clone();
+                entries.push(entry);
+            }
+
+            let mut out_buf = Vec::with_capacity(COALESCE_BUF_SIZE + 64 * 1024);
+            let mut idx = 0usize;
+
+            while idx < entries.len() {
                 if state.cancel.is_cancelled() {
                     return Err(TossError::Canceled);
                 }
-                let entry = state
-                    .entries_by_id
-                    .get(&file_id)
-                    .ok_or_else(|| TossError::ProtocolMismatch(format!("unknown file_id {file_id}")))?;
 
-                // Header: [file_id:4B][size:8B]
-                let mut hdr = [0u8; 12];
-                hdr[0..4].copy_from_slice(&file_id.to_le_bytes());
-                hdr[4..12].copy_from_slice(&entry.size.to_le_bytes());
-                send.write_all(&hdr)
-                    .await
-                    .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+                if entries[idx].size <= TINY_READ_THRESHOLD {
+                    // Collect contiguous run of tiny files (<= 256 KiB).
+                    let run_start = idx;
+                    while idx < entries.len() && entries[idx].size <= TINY_READ_THRESHOLD {
+                        idx += 1;
+                    }
+                    let tiny_run: Vec<SendEntry> = entries[run_start..idx].to_vec();
 
-                let mut hasher = blake3::Hasher::new();
-                if entry.size > 0 {
-                    let abs_path = entry.abs_path.clone();
-                    let mut remaining = entry.size;
-                    let mut offset = 0u64;
-                    while remaining > 0 {
-                        let to_read = remaining.min(read_buf.len() as u64) as usize;
-                        let p = abs_path.clone();
-                        let off = offset;
-                        let mut chunk = std::mem::take(&mut read_buf);
-                        let (returned_buf, n) =
-                            tokio::task::spawn_blocking(move || -> TossResult<(Vec<u8>, usize)> {
-                                let mut f = File::open(&p)?;
-                                f.seek(SeekFrom::Start(off))?;
-                                let mut got = 0usize;
-                                while got < to_read {
-                                    let n = f.read(&mut chunk[got..to_read])?;
-                                    if n == 0 {
-                                        break;
+                    // Pipeline parallel window reads (64 desktop / 16 mobile) ahead of coalesced QUIC writes.
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<TossResult<Vec<TinyReadResult>>>(2);
+                    let tiny_pool = state.buf_pool_tiny.clone();
+                    let cancel = state.cancel.clone();
+
+                    let reader = tokio::task::spawn_blocking(move || {
+                        for window in tiny_run.chunks(TINY_READ_WINDOW) {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let results: Vec<TossResult<TinyReadResult>> = window
+                                .par_iter()
+                                .map(|entry| {
+                                    let len = entry.size as usize;
+                                    if len == 0 {
+                                        let digest = *blake3::hash(&[]).as_bytes();
+                                        return Ok(TinyReadResult {
+                                            file_id: entry.file_id,
+                                            size: 0,
+                                            buf: None,
+                                            digest,
+                                        });
                                     }
-                                    got += n;
+                                    let mut buf = tiny_pool.acquire_len(len);
+                                    let mut f = File::open(&entry.abs_path)?;
+                                    f.read_exact(&mut buf[..len])?;
+                                    let digest = *blake3::hash(&buf[..len]).as_bytes();
+                                    Ok(TinyReadResult {
+                                        file_id: entry.file_id,
+                                        size: entry.size,
+                                        buf: Some(buf),
+                                        digest,
+                                    })
+                                })
+                                .collect();
+                            let mut ok_batch = Vec::with_capacity(results.len());
+                            for res in results {
+                                match res {
+                                    Ok(item) => ok_batch.push(item),
+                                    Err(e) => {
+                                        let _ = tx.blocking_send(Err(e));
+                                        return;
+                                    }
                                 }
-                                Ok((chunk, got))
-                            })
-                            .await
-                            .map_err(|e| TossError::TaskJoin(e.to_string()))??;
-                        read_buf = returned_buf;
-                        if n == 0 {
-                            return Err(TossError::Io(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                "source file truncated during send",
-                            )));
+                            }
+                            if tx.blocking_send(Ok(ok_batch)).is_err() {
+                                return;
+                            }
                         }
-                        hasher.update(&read_buf[..n]);
-                        send.write_all(&read_buf[..n])
+                    });
+
+                    let mut run_err: Option<TossError> = None;
+                    while let Some(batch_res) = rx.recv().await {
+                        if state.cancel.is_cancelled() {
+                            run_err = Some(TossError::Canceled);
+                            break;
+                        }
+                        let batch = match batch_res {
+                            Ok(b) => b,
+                            Err(e) => {
+                                run_err = Some(e);
+                                break;
+                            }
+                        };
+                        for item in batch {
+                            let data_len = item.size as usize;
+                            // Header: [file_id:4B][size:8B][data][blake3:32B]
+                            out_buf.extend_from_slice(&item.file_id.to_le_bytes());
+                            out_buf.extend_from_slice(&item.size.to_le_bytes());
+                            if let Some(ref b) = item.buf {
+                                out_buf.extend_from_slice(&b[..data_len]);
+                            }
+                            out_buf.extend_from_slice(&item.digest);
+                            drop(item.buf);
+
+                            state.bytes_sent.fetch_add(item.size, Ordering::Relaxed);
+                            state.files_sent.fetch_add(1, Ordering::Relaxed);
+
+                            if out_buf.len() >= COALESCE_BUF_SIZE {
+                                if let Err(e) = send.write_all(&out_buf).await {
+                                    run_err = Some(TossError::ConnectionFailed(e.to_string()));
+                                    break;
+                                }
+                                out_buf.clear();
+                            }
+                        }
+                        if run_err.is_some() {
+                            break;
+                        }
+                    }
+                    drop(rx);
+                    let _ = reader.await;
+                    if let Some(err) = run_err {
+                        return Err(err);
+                    }
+                } else {
+                    // Flush any buffered tiny frames before streaming a medium file (256 KiB ..= 16 MiB).
+                    if !out_buf.is_empty() {
+                        send.write_all(&out_buf)
                             .await
                             .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-                        offset += n as u64;
-                        remaining -= n as u64;
-                        state.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                        out_buf.clear();
                     }
-                }
 
-                let digest = hasher.finalize();
-                send.write_all(digest.as_bytes())
+                    let entry = entries[idx].clone();
+                    idx += 1;
+
+                    let mut hdr = [0u8; 12];
+                    hdr[0..4].copy_from_slice(&entry.file_id.to_le_bytes());
+                    hdr[4..12].copy_from_slice(&entry.size.to_le_bytes());
+                    send.write_all(&hdr)
+                        .await
+                        .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+
+                    // Open medium file ONCE and pipeline 1 MiB sequential reads + incremental BLAKE3.
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::channel::<TossResult<MediumReadMsg>>(MEDIUM_READ_AHEAD);
+                    let abs_path = entry.abs_path.clone();
+                    let file_size = entry.size;
+                    let pool = state.buf_pool_1m.clone();
+                    let cancel = state.cancel.clone();
+
+                    let reader = tokio::task::spawn_blocking(move || {
+                        let mut f = match File::open(&abs_path) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(e.into()));
+                                return;
+                            }
+                        };
+                        let mut hasher = blake3::Hasher::new();
+                        let mut remaining = file_size;
+                        while remaining > 0 {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let to_read = remaining.min(MEDIUM_READ_CHUNK as u64) as usize;
+                            let mut buf = pool.acquire_len(to_read);
+                            let mut got = 0usize;
+                            while got < to_read {
+                                match f.read(&mut buf[got..to_read]) {
+                                    Ok(0) => break,
+                                    Ok(n) => got += n,
+                                    Err(e) => {
+                                        let _ = tx.blocking_send(Err(e.into()));
+                                        return;
+                                    }
+                                }
+                            }
+                            if got == 0 {
+                                let _ = tx.blocking_send(Err(TossError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "source file truncated during send",
+                                ))));
+                                return;
+                            }
+                            hasher.update(&buf[..got]);
+                            remaining -= got as u64;
+                            if tx
+                                .blocking_send(Ok(MediumReadMsg::Chunk(buf, got)))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let digest = *hasher.finalize().as_bytes();
+                        let _ = tx.blocking_send(Ok(MediumReadMsg::Done(digest)));
+                    });
+
+                    let mut file_err: Option<TossError> = None;
+                    let mut sent_digest: Option<[u8; 32]> = None;
+                    while let Some(msg) = rx.recv().await {
+                        if state.cancel.is_cancelled() {
+                            file_err = Some(TossError::Canceled);
+                            break;
+                        }
+                        match msg {
+                            Ok(MediumReadMsg::Chunk(buf, len)) => {
+                                if let Err(e) = send.write_all(&buf[..len]).await {
+                                    file_err = Some(TossError::ConnectionFailed(e.to_string()));
+                                    break;
+                                }
+                                drop(buf);
+                                state.bytes_sent.fetch_add(len as u64, Ordering::Relaxed);
+                            }
+                            Ok(MediumReadMsg::Done(digest)) => {
+                                sent_digest = Some(digest);
+                                break;
+                            }
+                            Err(e) => {
+                                file_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    drop(rx);
+                    let _ = reader.await;
+                    if let Some(err) = file_err {
+                        return Err(err);
+                    }
+                    let digest = sent_digest.ok_or_else(|| {
+                        TossError::Engine("medium reader ended before digest".into())
+                    })?;
+                    send.write_all(&digest)
+                        .await
+                        .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+                    state.files_sent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            if !out_buf.is_empty() {
+                send.write_all(&out_buf)
                     .await
                     .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
             }

@@ -4,6 +4,12 @@ All notable changes to **Toss** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+### Changed
+- **Faster receive start:** the receiver now reuses the connection opened during ticket preview for the transfer itself, so it no longer connects twice or waits idle before data starts flowing.
+- **Transfer engine tuning:** updated Turbo v2 congestion controller, buffer pooling, QUIC transport windows, large-file range streaming, and sender-side pipelining.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

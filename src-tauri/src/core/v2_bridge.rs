@@ -2,18 +2,101 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::{
     db::{Db, TransferRow},
     error::{TossError, TossResult},
-    CollectionPreview, EventSink, FileMeta, FileReadyEvent, ProgressEvent, SendSession,
-    DIR_RECEIVE, DIR_SEND, IT_PENDING, STATE_ACTIVE, ST_CANCELED, ST_COMPLETED, ST_IN_PROGRESS,
-    ST_PAUSED,
+    sleep_prevent, CollectionPreview, EventSink, FileMeta, FileReadyEvent, ProgressEvent,
+    SendSession, DIR_RECEIVE, DIR_SEND, IT_PENDING, STATE_ACTIVE, ST_CANCELED, ST_COMPLETED,
+    ST_IN_PROGRESS, ST_PAUSED,
 };
+
+const DB_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const DB_BATCH_FLUSH_COUNT: usize = 100;
+
+enum CompletionBatchMsg {
+    Item((String, String, u64, String)),
+    Flush(oneshot::Sender<()>),
+}
+
+/// Batches `mark_items_completed_batch` SQLite WAL updates off the Tokio async thread
+/// (every 500ms or 100 items) instead of committing 1 synchronous transaction per file.
+#[derive(Clone)]
+struct CompletionBatcher {
+    tx: mpsc::UnboundedSender<CompletionBatchMsg>,
+}
+
+async fn flush_batch(
+    db: Arc<Db>,
+    tid: String,
+    buf: &mut Vec<(String, String, u64, String)>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(buf);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.mark_items_completed_batch(&tid, &batch);
+    })
+    .await;
+}
+
+impl CompletionBatcher {
+    fn spawn(db: Arc<Db>, transfer_id: String) -> (Self, tokio::task::JoinHandle<()>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<CompletionBatchMsg>();
+        let handle = tokio::spawn(async move {
+            let mut pending: Vec<(String, String, u64, String)> =
+                Vec::with_capacity(DB_BATCH_FLUSH_COUNT);
+            let mut ticker = tokio::time::interval(DB_BATCH_FLUSH_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(CompletionBatchMsg::Item(item)) => {
+                                pending.push(item);
+                                if pending.len() >= DB_BATCH_FLUSH_COUNT {
+                                    flush_batch(db.clone(), transfer_id.clone(), &mut pending).await;
+                                }
+                            }
+                            Some(CompletionBatchMsg::Flush(reply)) => {
+                                flush_batch(db.clone(), transfer_id.clone(), &mut pending).await;
+                                let _ = reply.send(());
+                            }
+                            None => {
+                                flush_batch(db.clone(), transfer_id.clone(), &mut pending).await;
+                                break;
+                            }
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        flush_batch(db.clone(), transfer_id.clone(), &mut pending).await;
+                    }
+                }
+            }
+        });
+        (Self { tx }, handle)
+    }
+
+    fn record(&self, relative_path: String, full_path: String, size: u64) {
+        let _ = self
+            .tx
+            .send(CompletionBatchMsg::Item((relative_path, full_path, size, String::new())));
+    }
+
+    async fn flush(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(CompletionBatchMsg::Flush(reply_tx)).is_ok() {
+            let _ = reply_rx.await;
+        }
+    }
+}
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -76,8 +159,7 @@ fn map_manifest_items(manifest: &toss_core::Manifest) -> Vec<FileMeta> {
 
 struct BridgeEventSink {
     sink: Arc<dyn EventSink>,
-    db: Arc<Db>,
-    zero_trace: bool,
+    completion_batcher: Option<CompletionBatcher>,
     display_name: String,
 }
 
@@ -117,14 +199,8 @@ impl toss_core::TransferEvents for BridgeEventSink {
             .next()
             .unwrap_or(&event.relative_path)
             .to_string();
-        if !self.zero_trace {
-            let _ = self.db.mark_item_completed(
-                &event.transfer_id,
-                &event.relative_path,
-                &event.full_path,
-                event.size,
-                "",
-            );
+        if let Some(ref batcher) = self.completion_batcher {
+            batcher.record(event.relative_path.clone(), event.full_path.clone(), event.size);
         }
         self.sink.emit_file_ready(FileReadyEvent {
             transfer_id: event.transfer_id,
@@ -136,11 +212,27 @@ impl toss_core::TransferEvents for BridgeEventSink {
     }
 }
 
+struct ManagedSender {
+    active: toss_core::ActiveSender,
+    // Keeps Windows 1ms timer resolution (timeBeginPeriod(1)) & sleep inhibition active while sending.
+    _sleep_guard: sleep_prevent::SleepGuard,
+}
+
+struct CachedV2Preview {
+    ticket: String,
+    password: String,
+    manifest: toss_core::Manifest,
+    endpoint: iroh::Endpoint,
+    connection: iroh::endpoint::Connection,
+    cached_at: std::time::Instant,
+}
+
 /// Bridge connecting Toss Desktop's Tauri IPC layer to the shared `toss-core` v2 Turbo crate.
 pub struct TossV2Bridge {
     archive: toss_core::ArchiveStore,
-    senders: Mutex<HashMap<String, toss_core::ActiveSender>>,
+    senders: Mutex<HashMap<String, ManagedSender>>,
     receivers: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    preview_cache: Mutex<Option<CachedV2Preview>>,
 }
 
 impl TossV2Bridge {
@@ -151,6 +243,59 @@ impl TossV2Bridge {
             archive,
             senders: Mutex::new(HashMap::new()),
             receivers: Arc::new(Mutex::new(HashMap::new())),
+            preview_cache: Mutex::new(None),
+        })
+    }
+
+    /// Closes a cached preview connection off the critical path.
+    fn discard_cached_preview(&self, entry: Option<CachedV2Preview>) {
+        if let Some(old) = entry {
+            tokio::spawn(async move {
+                old.connection.close(0u32.into(), b"preview-drop");
+                old.endpoint.close().await;
+            });
+        }
+    }
+
+    fn close_stale_cached_preview(&self) {
+        let stale = {
+            let mut g = match self.preview_cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if g.as_ref()
+                .is_some_and(|c| c.cached_at.elapsed() >= Duration::from_secs(60))
+            {
+                g.take()
+            } else {
+                None
+            }
+        };
+        self.discard_cached_preview(stale);
+    }
+
+    fn take_cached_preview(
+        &self,
+        ticket: &str,
+        password: &str,
+    ) -> Option<toss_core::PreconnectedReceive> {
+        let trimmed = ticket.trim();
+        let mut g = match self.preview_cache.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let matches = g.as_ref().is_some_and(|c| {
+            c.ticket == trimmed
+                && c.password == password
+                && c.cached_at.elapsed() < Duration::from_secs(60)
+        });
+        if !matches {
+            return None;
+        }
+        g.take().map(|c| toss_core::PreconnectedReceive {
+            endpoint: c.endpoint,
+            connection: c.connection,
+            manifest: c.manifest,
         })
     }
 
@@ -202,11 +347,11 @@ impl TossV2Bridge {
 
         let events = Arc::new(BridgeEventSink {
             sink: sink.clone(),
-            db: db.clone(),
-            zero_trace: settings.zero_trace,
+            completion_batcher: None,
             display_name: initial_name,
         });
 
+        let sleep_guard = sleep_prevent::engage();
         let active = toss_core::start_send(path_bufs.clone(), password, net_cfg, events)
             .await
             .map_err(map_v2_err)?;
@@ -231,8 +376,8 @@ impl TossV2Bridge {
         };
 
         if !settings.zero_trace {
-            let source_path = path_bufs.first().map(|p| p.to_string_lossy().to_string());
-            let _ = db.insert_transfer(&TransferRow {
+            let db_cl = db.clone();
+            let row = TransferRow {
                 id: transfer_id.clone(),
                 direction: DIR_SEND.to_string(),
                 status: ST_IN_PROGRESS.to_string(),
@@ -240,7 +385,7 @@ impl TossV2Bridge {
                 display_name: display_name.clone(),
                 extra_count,
                 is_folder: manifest.is_folder,
-                source_path,
+                source_path: path_bufs.first().map(|p| p.to_string_lossy().to_string()),
                 created_at: now_epoch_ms(),
                 total_files: manifest.total_files,
                 completed_files: 0,
@@ -249,14 +394,24 @@ impl TossV2Bridge {
                 target_dir: None,
                 locked,
                 owner_instance: instance_id.to_string(),
-            });
-            let _ = db.insert_items_full(&transfer_id, &items, None, "", "", IT_PENDING);
+            };
+            let items_cl = items.clone();
+            let tid_cl = transfer_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = db_cl.insert_transfer(&row);
+                let _ = db_cl.insert_items_full(&tid_cl, &items_cl, None, "", "", IT_PENDING);
+            })
+            .await;
         }
 
+        let managed = ManagedSender {
+            active,
+            _sleep_guard: sleep_guard,
+        };
         if let Ok(mut g) = self.senders.lock() {
-            g.insert(transfer_id.clone(), active);
+            g.insert(transfer_id.clone(), managed);
         } else if let Err(p) = self.senders.lock() {
-            p.into_inner().insert(transfer_id.clone(), active);
+            p.into_inner().insert(transfer_id.clone(), managed);
         }
 
         Ok(SendSession {
@@ -282,9 +437,33 @@ impl TossV2Bridge {
     ) -> TossResult<CollectionPreview> {
         let decoded = toss_core::TossTicket::decode(ticket).map_err(map_v2_err)?;
         let net_cfg = Self::net_config(db, force_local_test);
-        let manifest = toss_core::preview_ticket(ticket, password, net_cfg)
+        self.close_stale_cached_preview();
+        // Keep the endpoint + connection alive so start_receive reuses it instead of
+        // reconnecting (no second bind/handshake/hole-punch wait).
+        let manifest = match toss_core::preview_ticket_connection(ticket, password, net_cfg)
             .await
-            .map_err(map_v2_err)?;
+        {
+            Ok((manifest, endpoint, connection)) => {
+                let entry = CachedV2Preview {
+                    ticket: ticket.trim().to_string(),
+                    password: password.unwrap_or("").trim().to_string(),
+                    manifest: manifest.clone(),
+                    endpoint,
+                    connection,
+                    cached_at: std::time::Instant::now(),
+                };
+                let prev = {
+                    let mut g = match self.preview_cache.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    g.replace(entry)
+                };
+                self.discard_cached_preview(prev);
+                manifest
+            }
+            Err(e) => return Err(map_v2_err(e)),
+        };
 
         let items = map_manifest_items(&manifest);
         Ok(CollectionPreview {
@@ -318,6 +497,9 @@ impl TossV2Bridge {
         let settings = db.settings()?;
         let net_cfg = Self::net_config(&db, force_local_test);
         let decoded = toss_core::TossTicket::decode(&ticket).map_err(map_v2_err)?;
+        let pw_key = password.as_deref().unwrap_or("").trim().to_string();
+        let preconnected = self.take_cached_preview(&ticket, &pw_key);
+        self.close_stale_cached_preview();
 
         let target_path = PathBuf::from(target_dir.trim());
         std::fs::create_dir_all(&target_path)?;
@@ -352,10 +534,16 @@ impl TossV2Bridge {
             });
         }
 
+        let (completion_batcher, batcher_handle) = if !settings.zero_trace {
+            let (b, h) = CompletionBatcher::spawn(db.clone(), tid.clone());
+            (Some(b), Some(h))
+        } else {
+            (None, None)
+        };
+
         let events = Arc::new(BridgeEventSink {
             sink: sink.clone(),
-            db: db.clone(),
-            zero_trace: settings.zero_trace,
+            completion_batcher: completion_batcher.clone(),
             display_name: String::new(),
         });
         let archive = self.archive.clone();
@@ -364,7 +552,9 @@ impl TossV2Bridge {
         let zero_trace = settings.zero_trace;
 
         tokio::spawn(async move {
-            let res = toss_core::receive_ticket(
+            // Keeps Windows 1ms timer resolution (timeBeginPeriod(1)) & sleep inhibition active while receiving.
+            let _sleep_guard = sleep_prevent::engage();
+            let res = toss_core::receive_ticket_with_preconnected(
                 ticket.trim(),
                 target_path.clone(),
                 Some(tid_task.clone()),
@@ -373,8 +563,17 @@ impl TossV2Bridge {
                 archive,
                 events,
                 cancel,
+                preconnected,
             )
             .await;
+
+            if let Some(ref b) = completion_batcher {
+                b.flush().await;
+            }
+            drop(completion_batcher);
+            if let Some(h) = batcher_handle {
+                let _ = h.await;
+            }
 
             if let Ok(mut g) = receivers_map.lock() {
                 g.remove(&tid_task);
@@ -434,7 +633,7 @@ impl TossV2Bridge {
             g.remove(transfer_id)
         };
         if let Some(s) = sender {
-            s.shutdown().await;
+            s.active.shutdown().await;
             let _ = db.update_status(transfer_id, ST_CANCELED);
             return true;
         }
@@ -471,7 +670,7 @@ impl TossV2Bridge {
     }
 
     pub async fn shutdown(&self) {
-        let senders: Vec<toss_core::ActiveSender> = {
+        let senders: Vec<ManagedSender> = {
             let mut g = match self.senders.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -479,7 +678,7 @@ impl TossV2Bridge {
             g.drain().map(|(_, s)| s).collect()
         };
         for s in senders {
-            s.shutdown().await;
+            s.active.shutdown().await;
         }
         let receivers: Vec<CancellationToken> = {
             let mut g = match self.receivers.lock() {

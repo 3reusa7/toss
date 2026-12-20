@@ -37,7 +37,7 @@ use crate::core::{
     },
     session, sleep_prevent, FileMeta, FileReadyEvent, ProgressEvent, TossEngine, IT_COMPLETED,
     IT_DOWNLOADING, IT_FAILED, IT_PENDING, STATE_ACTIVE, STATE_PAUSED, STATE_RECONNECTING,
-    ST_CANCELED, ST_COMPLETED, ST_PAUSED, STOP_CANCEL, STOP_PAUSE, STOP_SHUTDOWN,
+    ST_CANCELED, ST_COMPLETED, ST_PAUSED, STOP_CANCEL,
 };
 
 const WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -45,7 +45,9 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(3);
 const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const LARGE_FILE_THRESHOLD: u64 = 32 * 1024 * 1024;
 const FOUR_STREAM_THRESHOLD: u64 = 64 * 1024 * 1024;
-const MAX_REORDER_CHUNKS: u64 = 64;
+const MAX_REORDER_CHUNKS: u64 = 128;
+/// Timeout for one peer control request (verify chunk / verify EOF).
+const PEER_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 const VERIFY_PIPELINE_DEPTH: usize = 6;
 
 fn choose_stream_plan(
@@ -69,18 +71,14 @@ fn choose_stream_plan(
     }
 
     if mode == ConnectionMode::Local || (bw >= 80_000_000 && loss < 0.5) {
-        let streams = if file_size >= FOUR_STREAM_THRESHOLD && remaining_chunks >= 4 {
-            4
-        } else if remaining_chunks >= 2 {
-            2
+        // Fast links: up to 8 parallel streams with short 8-16 MiB segments so the
+        // workers stay busy and one slow request does not stall the whole file.
+        let (max_streams, seg) = if file_size >= FOUR_STREAM_THRESHOLD {
+            (8, 8)
         } else {
-            1
+            (4, 16)
         };
-        let seg = if file_size >= FOUR_STREAM_THRESHOLD {
-            32
-        } else {
-            64
-        };
+        let streams = remaining_chunks.clamp(1, max_streams as u64) as usize;
         return (streams, seg);
     }
 
@@ -351,32 +349,37 @@ pub fn sanitize_progress(
     (clamped_bytes, file_percent, speed_bps)
 }
 
+/// Latest progress that still has to be written to the database.
+/// `None` means nothing changed since the last flush.
 pub struct PendingDbProgress {
-    dirty: AtomicBool,
-    completed: AtomicU64,
-    bytes: AtomicU64,
+    state: Mutex<Option<(usize, u64)>>,
 }
 
 impl PendingDbProgress {
-    pub fn new(completed: usize, bytes: u64) -> Self {
+    pub fn new() -> Self {
         Self {
-            dirty: AtomicBool::new(false),
-            completed: AtomicU64::new(completed as u64),
-            bytes: AtomicU64::new(bytes),
+            state: Mutex::new(None),
         }
     }
 
     pub fn mark(&self, completed: usize, bytes: u64) {
-        self.completed.store(completed as u64, Ordering::Release);
-        self.bytes.store(bytes, Ordering::Release);
-        self.dirty.store(true, Ordering::Release);
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some((completed, bytes));
     }
 
     pub fn flush_if_dirty(&self, db: &Db, transfer_id: &str) {
-        if self.dirty.swap(false, Ordering::AcqRel) {
-            let comp = self.completed.load(Ordering::Acquire) as usize;
-            let bytes = self.bytes.load(Ordering::Acquire);
-            if let Err(err) = db.update_progress(transfer_id, comp, bytes) {
+        let next = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some((completed, bytes)) = next {
+            if let Err(err) = db.update_progress(transfer_id, completed, bytes) {
                 tracing::warn!("progress db update failed: {err}");
             }
         }
@@ -453,12 +456,19 @@ impl ProgressReporter {
         self.completed_files = completed;
         self.peak_bytes = self.peak_bytes.max(bytes_start).min(self.total_bytes);
         self.last_bytes = self.peak_bytes;
+        self.last_time = Instant::now();
     }
 
     pub fn set_file(&mut self, name: String, zero_based_index: usize, size: u64) {
         self.current_file = name;
         self.file_index = (zero_based_index + 1).min(self.total_files.max(1));
         self.file_size = size;
+    }
+
+    /// Final tick of a phase with the current file shown as full.
+    pub fn finish_phase(&mut self, bytes_done: u64) {
+        let file_size = self.file_size;
+        self.tick(bytes_done, file_size, true, STATE_ACTIVE);
     }
 
     pub fn tick(&mut self, bytes_done: u64, file_done: u64, force: bool, state: &str) {
@@ -574,7 +584,7 @@ pub async fn run_receive(
             ConnectionMode::Direct
         },
     ));
-    let pending_db = Arc::new(PendingDbProgress::new(0, 0));
+    let pending_db = Arc::new(PendingDbProgress::new());
     let flusher_token = token.child_token();
     let flusher_handle = if !zero_trace {
         let flusher_db = engine.db.clone();
@@ -753,8 +763,6 @@ pub async fn run_receive(
         let _ = h.await;
     }
     engine.chunk_pool.trim_to(16);
-    let _ = STOP_PAUSE;
-    let _ = STOP_SHUTDOWN;
     engine.finish_receive_task(&transfer_id);
 }
 
@@ -1180,9 +1188,16 @@ async fn receive_connected(
                         continue;
                     };
 
-                    let derived_dest =
+                    let base_dest =
                         strip_part_suffix(&part).unwrap_or_else(|| destination.clone());
-                    reserved_guard.insert(derived_dest.clone());
+                    let derived_dest = if reserved_guard.contains(&base_dest)
+                        || to_fs_path(&base_dest).exists()
+                    {
+                        resolve_non_colliding_path(&base_dest, &mut reserved_guard)
+                    } else {
+                        reserved_guard.insert(base_dest.clone());
+                        base_dest
+                    };
 
                     let disk_len = std::fs::metadata(to_fs_path(&part))
                         .map(|m| m.len())
@@ -1257,83 +1272,91 @@ async fn receive_connected(
         let _ = engine.db.set_items_pending(transfer_id, &needs_reset_pending);
     }
 
-    for pv in needs_peer_verify {
-        if token.is_cancelled() {
-            return Err(TossError::Canceled);
-        }
-        let peer_hash = verify_chunk_with_peer(
-            connection,
-            ticket,
-            crypto.map(Arc::as_ref),
-            pv.wire_file_index,
-            pv.last_idx,
-            pv.safe_offset,
-            pv.disk_hash,
-        )
-        .await?;
+    if !needs_peer_verify.is_empty() {
+        let verify_results: Vec<TossResult<PreparedItem>> =
+            futures_util::stream::iter(needs_peer_verify.into_iter().map(|pv| async move {
+                let peer_hash = verify_chunk_with_peer(
+                    connection,
+                    ticket,
+                    crypto.map(Arc::as_ref),
+                    pv.wire_file_index,
+                    pv.last_idx,
+                    pv.safe_offset,
+                    pv.disk_hash,
+                    token,
+                )
+                .await?;
 
-        let disk_hex = HEXUPPER.encode(&pv.disk_hash);
-        let matches_ckpt =
-            pv.checkpoint_hash.is_empty() || pv.checkpoint_hash.eq_ignore_ascii_case(&disk_hex);
-        let (safe_offset, verified_last_hash) = if pv.disk_hash == peer_hash && matches_ckpt {
-            if pv.disk_len != pv.safe_offset {
-                let part_trunc = pv.part_path.clone();
-                let target_len = pv.safe_offset;
-                tokio::task::spawn_blocking(move || -> TossResult<()> {
-                    let f = OpenOptions::new().write(true).open(to_fs_path(&part_trunc))?;
-                    f.set_len(target_len)?;
-                    Ok(())
+                let disk_hex = HEXUPPER.encode(&pv.disk_hash);
+                let matches_ckpt = pv.checkpoint_hash.is_empty()
+                    || pv.checkpoint_hash.eq_ignore_ascii_case(&disk_hex);
+                let (safe_offset, verified_last_hash) = if pv.disk_hash == peer_hash && matches_ckpt
+                {
+                    if pv.disk_len != pv.safe_offset {
+                        let part_trunc = pv.part_path.clone();
+                        let target_len = pv.safe_offset;
+                        tokio::task::spawn_blocking(move || -> TossResult<()> {
+                            let f = OpenOptions::new().write(true).open(to_fs_path(&part_trunc))?;
+                            f.set_len(target_len)?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(TossError::engine)??;
+                    }
+                    (pv.safe_offset, disk_hex)
+                } else {
+                    tracing::warn!(
+                        "last verified chunk mismatch on {:?}, resetting to 0",
+                        pv.part_path
+                    );
+                    let part_reset = pv.part_path.clone();
+                    tokio::task::spawn_blocking(move || -> TossResult<()> {
+                        let f = OpenOptions::new().write(true).open(to_fs_path(&part_reset))?;
+                        f.set_len(0)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(TossError::engine)??;
+                    (0, String::new())
+                };
+
+                let total_chunks = chunk_count_for_size(pv.item.size);
+                let start_chunk = if pv.item.size == 0 {
+                    0
+                } else if safe_offset == pv.item.size {
+                    total_chunks
+                } else {
+                    safe_offset / CHUNK_SIZE as u64
+                };
+
+                if !zero_trace {
+                    let _ = engine.db.update_item_checkpoint(
+                        transfer_id,
+                        &pv.item.relative_path,
+                        safe_offset,
+                        &verified_last_hash,
+                        &pv.part_path.to_string_lossy(),
+                        IT_PENDING,
+                    );
+                }
+
+                Ok(PreparedItem::NeedTransfer {
+                    index: pv.index,
+                    wire_file_index: pv.wire_file_index,
+                    item: pv.item,
+                    part_path: pv.part_path,
+                    final_dest: pv.final_dest,
+                    start_chunk,
+                    safe_offset,
+                    last_chunk_hash: verified_last_hash,
                 })
-                .await
-                .map_err(TossError::engine)??;
-            }
-            (pv.safe_offset, disk_hex)
-        } else {
-            tracing::warn!(
-                "last verified chunk mismatch on {:?}, resetting to 0",
-                pv.part_path
-            );
-            let part_reset = pv.part_path.clone();
-            tokio::task::spawn_blocking(move || -> TossResult<()> {
-                let f = OpenOptions::new().write(true).open(to_fs_path(&part_reset))?;
-                f.set_len(0)?;
-                Ok(())
-            })
-            .await
-            .map_err(TossError::engine)??;
-            (0, String::new())
-        };
-
-        let total_chunks = chunk_count_for_size(pv.item.size);
-        let start_chunk = if pv.item.size == 0 {
-            0
-        } else if safe_offset == pv.item.size {
-            total_chunks
-        } else {
-            safe_offset / CHUNK_SIZE as u64
-        };
-
-        if !zero_trace {
-            let _ = engine.db.update_item_checkpoint(
-                transfer_id,
-                &pv.item.relative_path,
-                safe_offset,
-                &verified_last_hash,
-                &pv.part_path.to_string_lossy(),
-                IT_PENDING,
-            );
+            }))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        for result in verify_results {
+            prepared_list.push(result?);
         }
-
-        prepared_list.push(PreparedItem::NeedTransfer {
-            index: pv.index,
-            wire_file_index: pv.wire_file_index,
-            item: pv.item,
-            part_path: pv.part_path,
-            final_dest: pv.final_dest,
-            start_chunk,
-            safe_offset,
-            last_chunk_hash: verified_last_hash,
-        });
     }
 
     let mut tiny_queue = Vec::new();
@@ -1433,7 +1456,6 @@ async fn receive_connected(
             crypto.map(Arc::as_ref),
             tiny_queue,
             items_state,
-            &reserved,
             zero_trace,
             has_bulk,
             link_hints,
@@ -1498,9 +1520,9 @@ async fn receive_connected(
                 {
                     2
                 } else if mode == ConnectionMode::Local || bw >= 80_000_000 {
-                    io_worker_concurrency().clamp(8, 12)
+                    io_worker_concurrency().clamp(12, 16)
                 } else {
-                    4
+                    8
                 };
                 link_hints
                     .active_streams
@@ -1578,7 +1600,6 @@ async fn transfer_tiny_files_packed(
     crypto: Option<&SessionCrypto>,
     tiny_items: Vec<PreparedItem>,
     items_state: &Arc<Mutex<Vec<ItemRow>>>,
-    _reserved: &Arc<Mutex<HashSet<PathBuf>>>,
     zero_trace: bool,
     has_bulk: bool,
     link_hints: &Arc<AdaptiveLinkHints>,
@@ -1640,9 +1661,9 @@ async fn transfer_tiny_files_packed(
     } else if has_bulk {
         // Large files run alongside on their own streams; keep enough tiny-file streams
         // that per-file open/create latency on either side does not cap throughput.
-        8.min(batches.len())
+        12.min(batches.len())
     } else {
-        io_worker_concurrency().clamp(6, 10).min(batches.len())
+        io_worker_concurrency().clamp(8, 12).min(batches.len())
     };
     link_hints
         .active_streams
@@ -1840,7 +1861,10 @@ async fn transfer_tiny_files_packed(
                 &WireRequest::PackedStream(Handshake::new(session_id, auth_proof, 0)),
             )
             .await?;
-            let ack = read_ack(&mut recv).await?;
+            let ack = tokio::select! {
+                _ = token.cancelled() => return Err(TossError::Canceled),
+                r = read_ack(&mut recv) => r?,
+            };
             if ack.status != WireStatus::Ok {
                 return Err(ack.status.into_error());
             }
@@ -2024,7 +2048,7 @@ async fn transfer_tiny_files_packed(
         let done = bytes_done_atomic.load(Ordering::Acquire);
         let comp = completed_atomic.load(Ordering::Acquire) as usize;
         rep.set_completed(comp);
-        rep.tick(done, 0, true, STATE_ACTIVE);
+        rep.finish_phase(done);
     }
     Ok(())
 }
@@ -2037,41 +2061,49 @@ async fn verify_chunk_with_peer(
     chunk_index: u64,
     verified_bytes: u64,
     last_chunk_hash: [u8; 32],
+    token: &CancellationToken,
 ) -> TossResult<[u8; 32]> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|e| TossError::connection_failed(format!("open verify bi: {e}")))?;
-    let auth_proof = crypto.map(SessionCrypto::auth_proof).unwrap_or([0u8; 32]);
-    write_request(
-        &mut send,
-        &WireRequest::VerifyChunk {
-            handshake: Handshake::new(ticket.session_id, auth_proof, 0),
-            resume: ResumeBitmap {
-                file_index,
-                verified_bytes,
-                verified_chunks: chunk_index,
-                last_chunk_hash,
+    let request = async {
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| TossError::connection_failed(format!("open verify bi: {e}")))?;
+        let auth_proof = crypto.map(SessionCrypto::auth_proof).unwrap_or([0u8; 32]);
+        write_request(
+            &mut send,
+            &WireRequest::VerifyChunk {
+                handshake: Handshake::new(ticket.session_id, auth_proof, 0),
+                resume: ResumeBitmap {
+                    file_index,
+                    verified_bytes,
+                    verified_chunks: chunk_index,
+                    last_chunk_hash,
+                },
             },
-        },
-    )
-    .await?;
-    let _ = send.finish();
+        )
+        .await?;
+        let _ = send.finish();
 
-    let ack = read_ack(&mut recv).await?;
-    if ack.status != WireStatus::Ok {
-        return Err(ack.status.into_error());
-    }
-    let frame = protocol::read_frame(&mut recv, 128).await?;
-    if let Some(c) = crypto {
-        c.decrypt_verify_hash(file_index, chunk_index, &frame)
-    } else {
-        if frame.len() != 32 {
-            return Err(TossError::protocol_mismatch("invalid verify hash frame length"));
+        let ack = read_ack(&mut recv).await?;
+        if ack.status != WireStatus::Ok {
+            return Err(ack.status.into_error());
         }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&frame);
-        Ok(out)
+        let frame = protocol::read_frame(&mut recv, 128).await?;
+        if let Some(c) = crypto {
+            c.decrypt_verify_hash(file_index, chunk_index, &frame)
+        } else {
+            if frame.len() != 32 {
+                return Err(TossError::protocol_mismatch("invalid verify hash frame length"));
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&frame);
+            Ok(out)
+        }
+    };
+    tokio::select! {
+        _ = token.cancelled() => Err(TossError::Canceled),
+        res = tokio::time::timeout(PEER_VERIFY_TIMEOUT, request) => res
+            .map_err(|_| TossError::connection_failed("verify chunk timed out"))?,
     }
 }
 
@@ -2080,36 +2112,44 @@ async fn verify_file_eof_with_peer(
     ticket: &TossTicket,
     crypto: Option<&SessionCrypto>,
     file_index: u32,
+    token: &CancellationToken,
 ) -> TossResult<[u8; 32]> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|e| TossError::connection_failed(format!("open eof bi: {e}")))?;
-    let auth_proof = crypto.map(SessionCrypto::auth_proof).unwrap_or([0u8; 32]);
-    write_request(
-        &mut send,
-        &WireRequest::VerifyFileEof {
-            handshake: Handshake::new(ticket.session_id, auth_proof, 0),
-            file_index,
-        },
-    )
-    .await?;
-    let _ = send.finish();
+    let request = async {
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| TossError::connection_failed(format!("open eof bi: {e}")))?;
+        let auth_proof = crypto.map(SessionCrypto::auth_proof).unwrap_or([0u8; 32]);
+        write_request(
+            &mut send,
+            &WireRequest::VerifyFileEof {
+                handshake: Handshake::new(ticket.session_id, auth_proof, 0),
+                file_index,
+            },
+        )
+        .await?;
+        let _ = send.finish();
 
-    let ack = read_ack(&mut recv).await?;
-    if ack.status != WireStatus::Ok {
-        return Err(ack.status.into_error());
-    }
-    let frame = protocol::read_frame(&mut recv, 128).await?;
-    if let Some(c) = crypto {
-        c.decrypt_verify_hash(file_index, u64::MAX, &frame)
-    } else {
-        if frame.len() != 32 {
-            return Err(TossError::protocol_mismatch("invalid eof hash frame length"));
+        let ack = read_ack(&mut recv).await?;
+        if ack.status != WireStatus::Ok {
+            return Err(ack.status.into_error());
         }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&frame);
-        Ok(out)
+        let frame = protocol::read_frame(&mut recv, 128).await?;
+        if let Some(c) = crypto {
+            c.decrypt_verify_hash(file_index, u64::MAX, &frame)
+        } else {
+            if frame.len() != 32 {
+                return Err(TossError::protocol_mismatch("invalid eof hash frame length"));
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&frame);
+            Ok(out)
+        }
+    };
+    tokio::select! {
+        _ = token.cancelled() => Err(TossError::Canceled),
+        res = tokio::time::timeout(PEER_VERIFY_TIMEOUT, request) => res
+            .map_err(|_| TossError::connection_failed("verify eof timed out"))?,
     }
 }
 
@@ -2218,9 +2258,8 @@ async fn download_prepared_item(
         buf: PooledBuf,
         plain_hash: [u8; 32],
         hash_hex: String,
-        eof_digest: Option<[u8; 32]>,
     }
-    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<IncomingChunk>(24);
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<IncomingChunk>(48);
 
     let writer_part = part_path.clone();
     let writer_part_str = part_path.to_string_lossy().to_string();
@@ -2234,8 +2273,6 @@ async fn download_prepared_item(
     let init_last_hash = last_chunk_hash.clone();
     let file_size = item.size;
     let write_pool = engine.write_pool.clone();
-    // Single-pass per-chunk BLAKE3 + VerifyFileEof eliminates double whole-file hashing on both peers.
-    let inline_eof_mode = false;
 
     // On resume (start_chunk > 0), hash the already-verified 0..start_chunk disk prefix in parallel
     // while network workers immediately begin downloading start_chunk..total_chunks.
@@ -2260,6 +2297,8 @@ async fn download_prepared_item(
         None
     };
 
+    let item_token = token.child_token();
+    let writer_token = item_token.clone();
     let writer_handle = tokio::task::spawn_blocking(
         move || -> TossResult<(u64, u64, String, Vec<[u8; 32]>)> {
             let fs_part = to_fs_path(&writer_part);
@@ -2287,25 +2326,15 @@ async fn download_prepared_item(
             let mut reorder: BTreeMap<u64, IncomingChunk> = BTreeMap::new();
             let mut bytes_since_ckpt = 0u64;
             let mut last_ckpt = Instant::now();
-            let mut whole_hasher = if inline_eof_mode {
-                Some(blake3::Hasher::new())
-            } else {
-                None
-            };
-            let mut expected_inline_eof: Option<[u8; 32]> = None;
 
             while let Some(incoming) = chunk_rx.blocking_recv() {
+                if writer_token.is_cancelled() {
+                    break;
+                }
                 reorder.insert(incoming.chunk_idx, incoming);
                 while let Some(item_chunk) = reorder.remove(&next_chunk) {
                     let clen = item_chunk.len;
-                    if let Some(ref mut hasher) = whole_hasher {
-                        hasher.update(&item_chunk.buf[..clen]);
-                    } else {
-                        chunk_hashes.push(item_chunk.plain_hash);
-                    }
-                    if let Some(eof) = item_chunk.eof_digest {
-                        expected_inline_eof = Some(eof);
-                    }
+                    chunk_hashes.push(item_chunk.plain_hash);
 
                     if let Some(ref mut cbuf) = coalesce_buf {
                         let slice = &item_chunk.buf[..clen];
@@ -2387,27 +2416,12 @@ async fn download_prepared_item(
             }
             drop(raw_file);
 
-            if next_chunk == total_chunks {
-                if let Some(hasher) = whole_hasher {
-                    let actual_eof = *hasher.finalize().as_bytes();
-                    let expected_eof = expected_inline_eof.ok_or_else(|| {
-                        TossError::protocol_mismatch("missing inline EOF BLAKE3 digest")
-                    })?;
-                    if actual_eof != expected_eof {
-                        return Err(TossError::chunk_corrupted(format!(
-                            "whole-file EOF BLAKE3 mismatch on {writer_rel}"
-                        )));
-                    }
-                }
-            }
-
             Ok((next_chunk, written_bytes, current_hash, chunk_hashes))
         },
     );
 
     let next_req_chunk = Arc::new(AtomicU64::new(start_chunk));
     let worker_failed = Arc::new(AtomicBool::new(false));
-    let item_token = token.child_token();
     let segment_chunks = segment_chunks.max(1);
     let mut workers = Vec::with_capacity(num_streams);
 
@@ -2421,7 +2435,6 @@ async fn download_prepared_item(
         let token = item_token.clone();
         let failed = worker_failed.clone();
         let chunk_pool = engine.chunk_pool.clone();
-        let want_eof_hash = inline_eof_mode;
 
         workers.push(tokio::spawn(async move {
             loop {
@@ -2473,13 +2486,16 @@ async fn download_prepared_item(
                         file_index: wire_file_index,
                         start_chunk: seg_start,
                         end_chunk: seg_end,
-                        want_eof_hash,
+                        want_eof_hash: false,
                     },
                 )
                 .await?;
                 let _ = send.finish();
 
-                let ack = read_ack(&mut recv).await?;
+                let ack = tokio::select! {
+                    _ = token.cancelled() => return Err(TossError::Canceled),
+                    r = read_ack(&mut recv) => r?,
+                };
                 if ack.status != WireStatus::Ok {
                     return Err(ack.status.into_error());
                 }
@@ -2527,22 +2543,7 @@ async fn download_prepared_item(
                     let crypto_cl = crypto.clone();
                     let is_final = frame.chunk_index + 1 == total_chunks;
                     let tag_or_hash = frame.chunk_hash_or_tag;
-                    let raw_eof = frame.eof_hash;
                     let cidx = frame.chunk_index;
-
-                    let eof_digest = if let Some(ref eof_bytes) = raw_eof {
-                        if let Some(ref c) = crypto_cl {
-                            Some(c.decrypt_verify_hash(wire_file_index, u64::MAX, eof_bytes)?)
-                        } else if eof_bytes.len() == 32 {
-                            let mut out = [0u8; 32];
-                            out.copy_from_slice(eof_bytes);
-                            Some(out)
-                        } else {
-                            return Err(TossError::protocol_mismatch("invalid eof digest len"));
-                        }
-                    } else {
-                        None
-                    };
 
                     if len >= 128 * 1024 {
                         pending_verify.push_back(tokio::task::spawn_blocking(
@@ -2561,7 +2562,6 @@ async fn download_prepared_item(
                                     buf: pooled_buf,
                                     plain_hash,
                                     hash_hex: hex,
-                                    eof_digest,
                                 })
                             },
                         ));
@@ -2587,7 +2587,6 @@ async fn download_prepared_item(
                                 buf: pooled_buf,
                                 plain_hash,
                                 hash_hex: hex,
-                                eof_digest,
                             })
                             .await
                             .is_err()
@@ -2677,21 +2676,20 @@ async fn download_prepared_item(
     };
     chunk_hashes.extend_from_slice(&tail_hashes);
 
-    if !inline_eof_mode {
-        let peer_eof = verify_file_eof_with_peer(
-            connection,
-            ticket,
-            crypto.map(Arc::as_ref),
-            wire_file_index,
-        )
-        .await?;
-        let local_eof = compute_chunk_tree_eof(&chunk_hashes);
-        if local_eof != peer_eof {
-            return Err(TossError::chunk_corrupted(format!(
-                "EOF chunk-tree BLAKE3 mismatch on {}",
-                item.relative_path
-            )));
-        }
+    let peer_eof = verify_file_eof_with_peer(
+        connection,
+        ticket,
+        crypto.map(Arc::as_ref),
+        wire_file_index,
+        &item_token,
+    )
+    .await?;
+    let local_eof = compute_chunk_tree_eof(&chunk_hashes);
+    if local_eof != peer_eof {
+        return Err(TossError::chunk_corrupted(format!(
+            "EOF chunk-tree BLAKE3 mismatch on {}",
+            item.relative_path
+        )));
     }
 
     let renamed = rename_part_no_clobber(&part_path, &final_dest, reserved).await?;
@@ -2738,34 +2736,6 @@ fn verify_or_decrypt_chunk(
     }
 }
 
-#[allow(dead_code)]
-fn rename_part_no_clobber_sync(
-    part: &Path,
-    destination: &Path,
-    reserved: &Mutex<HashSet<PathBuf>>,
-) -> TossResult<PathBuf> {
-    let mut target = destination.to_path_buf();
-    let mut last_error = std::io::Error::other("rename failed");
-    let fs_part = to_fs_path(part);
-    for attempt in 0..10u64 {
-        if to_fs_path(&target).exists() {
-            let mut guard = match reserved.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            target = resolve_non_colliding_path(destination, &mut guard);
-        }
-        match std::fs::rename(&fs_part, to_fs_path(&target)) {
-            Ok(()) => return Ok(target),
-            Err(err) => {
-                last_error = err;
-                std::thread::sleep(Duration::from_millis(80 + attempt * 40));
-            }
-        }
-    }
-    Err(TossError::from(last_error))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn mark_file_finished(
     engine: &TossEngine,
@@ -2805,14 +2775,10 @@ fn mark_file_finished(
     }
     if let Ok(mut rep) = reporter.lock() {
         rep.set_completed(completed);
-        rep.set_file(item.file_name.clone(), idx_or_0(index), item.size);
+        rep.set_file(item.file_name.clone(), index, item.size);
         rep.tick(total_done, item.size, true, STATE_ACTIVE);
     }
     finish_item(engine, transfer_id, item, index, final_dest, emitted_ready);
-}
-
-fn idx_or_0(index: usize) -> usize {
-    index
 }
 
 fn finish_item(

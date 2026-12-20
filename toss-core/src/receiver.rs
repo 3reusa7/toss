@@ -1,11 +1,11 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,21 +19,35 @@ use crate::{
         ArchiveBatcher, ArchiveStore, ArchiveTransferRow, ChunkBitset, ChunkBitsetUpdate,
         ItemCompletion,
     },
+    buf_pool::{BufferPool, PooledBuf},
     error::{TossError, TossResult},
     net::{
         bind_endpoint, large_stream_count, sample_connection_telemetry, small_stream_count,
-        NetConfig, TOSS_V2_ALPN,
+        tune_receive_window, wait_for_direct_path, NetConfig, CONNECTION_RECEIVE_WINDOW,
+        DIRECT_UPGRADE_WAIT, TOSS_V2_ALPN,
     },
     protocol::{
         check_disk_space, chunk_count_for_size, chunk_len_for_index, compute_auth_mac,
-        derive_password_key, ensure_safe_parent_dir, read_postcard_frame, sanitize_rel_path,
+        derive_password_key, ensure_safe_parent_dir_cached, read_postcard_frame, sanitize_rel_path,
         write_postcard_frame, AuthResult, ClientAuth, Manifest, ManifestFile, ServerChallenge,
-        StreamHello, LARGE_CHUNK_SIZE, LARGE_FILE_THRESHOLD, PROGRESS_THROTTLE_MS,
-        PROTOCOL_VERSION, SMALL_BUF_WRITER_SIZE,
+        StreamHello, LARGE_CHUNK_SIZE, LARGE_FILE_THRESHOLD, MEDIUM_READ_CHUNK,
+        PROGRESS_THROTTLE_MS, PROTOCOL_VERSION, SMALL_BUF_WRITER_SIZE, TINY_READ_THRESHOLD,
     },
     sender::{FileReadyEvent, ProgressEvent, TransferEvents},
     ticket::TossTicket,
 };
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const LARGE_WRITER_DEPTH: usize = 2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const LARGE_WRITER_DEPTH: usize = 4;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SMALL_WRITER_DEPTH: usize = 4;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SMALL_WRITER_DEPTH: usize = 8;
+
+const TINY_WRITER_BATCH: usize = 32;
 
 /// Result returned when a receive completes successfully.
 #[derive(Debug, Clone)]
@@ -93,12 +107,40 @@ fn write_exact_at(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> 
     }
 }
 
+/// Fast atomic rename avoiding an extra `exists()` NTFS stat on brand-new files.
 fn atomic_replace(part: &Path, final_path: &Path) -> TossResult<()> {
-    if final_path.exists() {
-        let _ = std::fs::remove_file(final_path);
+    match std::fs::rename(part, final_path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if final_path.exists() {
+                let _ = std::fs::remove_file(final_path);
+                std::fs::rename(part, final_path)?;
+                Ok(())
+            } else {
+                Err(first_err.into())
+            }
+        }
     }
-    std::fs::rename(part, final_path)?;
-    Ok(())
+}
+
+fn coalesce_contiguous_ranges(missing: &[u64]) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    let mut iter = missing.iter().copied();
+    let Some(mut start) = iter.next() else {
+        return ranges;
+    };
+    let mut end = start + 1;
+    for idx in iter {
+        if idx == end {
+            end += 1;
+        } else {
+            ranges.push((start, end));
+            start = idx;
+            end = idx + 1;
+        }
+    }
+    ranges.push((start, end));
+    ranges
 }
 
 async fn connect_and_auth(
@@ -129,7 +171,9 @@ async fn connect_and_auth(
     let challenge: ServerChallenge = read_postcard_frame(&mut recv).await?;
     if !challenge.ok {
         return Err(TossError::ProtocolMismatch(
-            challenge.error.unwrap_or_else(|| "handshake rejected".into()),
+            challenge
+                .error
+                .unwrap_or_else(|| "handshake rejected".into()),
         ));
     }
 
@@ -163,26 +207,103 @@ async fn connect_and_auth(
     Ok((conn, manifest))
 }
 
+/// An already authenticated sender connection kept alive from `preview_ticket_connection`
+/// so `receive_ticket_with_preconnected` can start sending data immediately without a second
+/// endpoint bind, handshake, or NAT hole-punching wait.
+pub struct PreconnectedReceive {
+    pub endpoint: Endpoint,
+    pub connection: Connection,
+    pub manifest: Manifest,
+}
+
 /// Connects to a sender, authenticates (zero cleartext), retrieves the manifest, and disconnects.
 pub async fn preview_ticket(
     raw_ticket: &str,
     password: Option<&str>,
     net_config: NetConfig,
 ) -> TossResult<Manifest> {
+    let (manifest, endpoint, conn) =
+        preview_ticket_connection(raw_ticket, password, net_config).await?;
+    conn.close(0u32.into(), b"preview-done");
+    endpoint.close().await;
+    Ok(manifest)
+}
+
+/// Same as `preview_ticket`, but keeps the endpoint and connection open so the caller can hand
+/// them to `receive_ticket_with_preconnected` instead of connecting a second time.
+pub async fn preview_ticket_connection(
+    raw_ticket: &str,
+    password: Option<&str>,
+    net_config: NetConfig,
+) -> TossResult<(Manifest, Endpoint, Connection)> {
     let ticket = TossTicket::decode(raw_ticket)?;
     let endpoint = bind_endpoint(&net_config, false).await?;
-    let res = connect_and_auth(&endpoint, &ticket, password, true).await;
-    endpoint.close().await;
-    res.map(|(_, m)| m)
+    match connect_and_auth(&endpoint, &ticket, password, true).await {
+        Ok((conn, manifest)) => Ok((manifest, endpoint, conn)),
+        Err(e) => {
+            endpoint.close().await;
+            Err(e)
+        }
+    }
+}
+
+struct PreparedReceivePlan {
+    completed_count: usize,
+    already_bytes: u64,
+    remaining_bytes: u64,
+    sanitized_paths: HashMap<u32, PathBuf>,
+    initial_bitsets: HashMap<(String, u32), ChunkBitset>,
+    small_files: Vec<ManifestFile>,
+    large_files: Vec<(ManifestFile, Vec<u64>, u64)>,
+}
+
+struct LargeFileState {
+    file_meta: ManifestFile,
+    total_chunks: u64,
+    part_path: PathBuf,
+    final_path: PathBuf,
+    part_file: RwLock<Option<File>>,
+    remaining_chunks: AtomicUsize,
+}
+
+struct LargeRangeTask {
+    file: Arc<LargeFileState>,
+    start_chunk: u64,
+    end_chunk: u64,
+}
+
+struct TinyWriteItem {
+    meta: ManifestFile,
+    part_path: PathBuf,
+    final_path: PathBuf,
+    data: Option<PooledBuf>,
+    len: usize,
+    expected_hash: [u8; 32],
+}
+
+enum SmallWriteCmd {
+    TinyBatch(Vec<TinyWriteItem>),
+    BeginMedium {
+        meta: ManifestFile,
+        part_path: PathBuf,
+        final_path: PathBuf,
+        size: u64,
+    },
+    MediumChunk(PooledBuf, usize),
+    EndMedium {
+        expected_hash: [u8; 32],
+    },
 }
 
 /// Receives all files for a `TOSS-...` ticket using:
-/// - **Large files (`> 16 MiB`)**: 4–6 parallel streams (2 on Relay), 4 MiB chunks, in-memory BLAKE3,
-///   exact byte-offset writes, SQLite compact bitset resume.
-/// - **Small files (`<= 16 MiB`)**: 8 persistent worker streams (4 on Relay), zero-stall pipelining,
-///   4 MiB `BufWriter`, on-the-fly BLAKE3 verify, flush/drop/atomic rename.
+/// - **NAT hole-punching upgrade wait**: waits briefly (event-driven) if starting on Relay so
+///   Direct/LAN paths unlock full concurrency immediately.
+/// - **Large files (`> 16 MiB`)**: work-stealing persistent `LargeRange` streams (6 LAN / 4 Direct /
+///   2 Relay) with zero per-chunk RTT stalls, pooled 4 MiB buffers, and overlapped BLAKE3 + disk writes.
+/// - **Small files (`<= 16 MiB`)**: 8 persistent worker streams (4 on Relay) with pooled network
+///   reads overlapped against dedicated blocking disk writers (no Tokio stalls).
 /// - **Batched SQLite WAL commits**: every 500ms or 100 items.
-/// - **Throttled progress telemetry**: `AtomicU64` + live `connection_type`/`rtt_ms` every 150ms.
+/// - **Dynamic BDP receive window + 150ms live telemetry**.
 #[allow(clippy::too_many_arguments)]
 pub async fn receive_ticket(
     raw_ticket: &str,
@@ -194,61 +315,135 @@ pub async fn receive_ticket(
     events: Arc<dyn TransferEvents>,
     cancel: CancellationToken,
 ) -> TossResult<ReceiveResult> {
+    receive_ticket_with_preconnected(
+        raw_ticket,
+        target_dir,
+        transfer_id,
+        password,
+        net_config,
+        archive,
+        events,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Receives a ticket, optionally reusing a connection opened by `preview_ticket_connection`.
+#[allow(clippy::too_many_arguments)]
+pub async fn receive_ticket_with_preconnected(
+    raw_ticket: &str,
+    target_dir: PathBuf,
+    transfer_id: Option<String>,
+    password: Option<&str>,
+    net_config: NetConfig,
+    archive: ArchiveStore,
+    events: Arc<dyn TransferEvents>,
+    cancel: CancellationToken,
+    preconnected: Option<PreconnectedReceive>,
+) -> TossResult<ReceiveResult> {
     let ticket = TossTicket::decode(raw_ticket)?;
     let tid = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
     std::fs::create_dir_all(&target_dir)?;
 
-    let endpoint = bind_endpoint(&net_config, false).await?;
-    let (conn, manifest) = match connect_and_auth(&endpoint, &ticket, password, false).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            endpoint.close().await;
-            return Err(e);
+    let (endpoint, conn, manifest) = match preconnected {
+        Some(pre) => (pre.endpoint, pre.connection, pre.manifest),
+        None => {
+            let endpoint = bind_endpoint(&net_config, false).await?;
+            let (conn, manifest) = match connect_and_auth(&endpoint, &ticket, password, false).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    endpoint.close().await;
+                    return Err(e);
+                }
+            };
+            (endpoint, conn, manifest)
         }
     };
 
-    // Load previously completed files & chunk bitsets for exact resume.
-    let completed_ids = archive.load_completed_file_ids(&tid)?;
-    let mut sanitized_paths: HashMap<u32, PathBuf> = HashMap::with_capacity(manifest.files.len());
-    let mut remaining_bytes = 0u64;
-    let mut already_bytes = 0u64;
-    let mut initial_bitsets: HashMap<(String, u32), ChunkBitset> = HashMap::new();
-    let mut small_files: Vec<ManifestFile> = Vec::new();
-    let mut large_files: Vec<(ManifestFile, Vec<u64>, u64)> = Vec::new();
-
-    for f in &manifest.files {
-        let rel = sanitize_rel_path(&f.relative_path)?;
-        let final_path = ensure_safe_parent_dir(&target_dir, &rel)?;
-        sanitized_paths.insert(f.file_id, final_path.clone());
-
-        if completed_ids.contains(&f.file_id) && final_path.exists() {
-            already_bytes = already_bytes.saturating_add(f.size);
-            continue;
-        }
-
-        if f.size > LARGE_FILE_THRESHOLD {
-            let total_chunks = chunk_count_for_size(f.size);
-            let bs = archive.load_chunk_bitset(&tid, f.file_id, total_chunks)?;
-            let missing = bs.missing_indices();
-            let done_bytes = (total_chunks - missing.len() as u64)
-                .saturating_mul(LARGE_CHUNK_SIZE as u64)
-                .min(f.size);
-            already_bytes = already_bytes.saturating_add(done_bytes);
-            remaining_bytes = remaining_bytes.saturating_add(f.size.saturating_sub(done_bytes));
-            initial_bitsets.insert((tid.clone(), f.file_id), bs);
-            large_files.push((f.clone(), missing, total_chunks));
+    // Start data immediately on whatever path is live (already Direct/LAN whenever possible).
+    // Hole punching keeps running in the background and upgrades the path mid-transfer.
+    let init_telem = if !net_config.lan_only && !net_config.loopback_only {
+        let telem = sample_connection_telemetry(&conn);
+        if telem.connection_type.is_relay() {
+            wait_for_direct_path(&conn, DIRECT_UPGRADE_WAIT, &cancel).await
         } else {
-            remaining_bytes = remaining_bytes.saturating_add(f.size);
-            small_files.push(f.clone());
+            telem
         }
-    }
+    } else {
+        sample_connection_telemetry(&conn)
+    };
 
-    // Pre-flight disk space check before writing any payload bytes.
-    if let Err(e) = check_disk_space(&target_dir, remaining_bytes) {
-        endpoint.close().await;
-        return Err(e);
-    }
+    // Validate paths, pre-create unique parent dirs (cached!), load bitsets, and check disk space off-reactor.
+    let plan = {
+        let archive = archive.clone();
+        let tid = tid.clone();
+        let target_dir = target_dir.clone();
+        let manifest_files = manifest.files.clone();
+        let prep_res = tokio::task::spawn_blocking(move || -> TossResult<PreparedReceivePlan> {
+            let completed_ids = archive.load_completed_file_ids(&tid)?;
+            let mut sanitized_paths: HashMap<u32, PathBuf> =
+                HashMap::with_capacity(manifest_files.len());
+            let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+            let mut remaining_bytes = 0u64;
+            let mut already_bytes = 0u64;
+            let mut initial_bitsets: HashMap<(String, u32), ChunkBitset> = HashMap::new();
+            let mut small_files: Vec<ManifestFile> = Vec::new();
+            let mut large_files: Vec<(ManifestFile, Vec<u64>, u64)> = Vec::new();
+
+            for f in &manifest_files {
+                let rel = sanitize_rel_path(&f.relative_path)?;
+                let final_path =
+                    ensure_safe_parent_dir_cached(&target_dir, &rel, &mut verified_dirs)?;
+                sanitized_paths.insert(f.file_id, final_path.clone());
+
+                if completed_ids.contains(&f.file_id) && final_path.exists() {
+                    already_bytes = already_bytes.saturating_add(f.size);
+                    continue;
+                }
+
+                if f.size > LARGE_FILE_THRESHOLD {
+                    let total_chunks = chunk_count_for_size(f.size);
+                    let bs = archive.load_chunk_bitset(&tid, f.file_id, total_chunks)?;
+                    let missing = bs.missing_indices();
+                    let done_bytes = (total_chunks - missing.len() as u64)
+                        .saturating_mul(LARGE_CHUNK_SIZE as u64)
+                        .min(f.size);
+                    already_bytes = already_bytes.saturating_add(done_bytes);
+                    remaining_bytes = remaining_bytes.saturating_add(f.size.saturating_sub(done_bytes));
+                    initial_bitsets.insert((tid.clone(), f.file_id), bs);
+                    large_files.push((f.clone(), missing, total_chunks));
+                } else {
+                    remaining_bytes = remaining_bytes.saturating_add(f.size);
+                    small_files.push(f.clone());
+                }
+            }
+
+            check_disk_space(&target_dir, remaining_bytes)?;
+
+            Ok(PreparedReceivePlan {
+                completed_count: completed_ids.len(),
+                already_bytes,
+                remaining_bytes,
+                sanitized_paths,
+                initial_bitsets,
+                small_files,
+                large_files,
+            })
+        })
+        .await
+        .map_err(|e| TossError::TaskJoin(e.to_string()))?;
+
+        match prep_res {
+            Ok(p) => p,
+            Err(e) => {
+                endpoint.close().await;
+                return Err(e);
+            }
+        }
+    };
+    let _ = plan.remaining_bytes;
 
     archive.upsert_transfer(&ArchiveTransferRow {
         id: tid.clone(),
@@ -259,19 +454,29 @@ pub async fn receive_ticket(
         is_folder: manifest.is_folder,
         created_at: now_epoch_ms(),
         total_files: manifest.total_files,
-        completed_files: completed_ids.len(),
+        completed_files: plan.completed_count,
         total_bytes: manifest.total_bytes,
-        bytes_transferred: already_bytes,
+        bytes_transferred: plan.already_bytes,
         target_dir: Some(target_dir.to_string_lossy().to_string()),
         locked: ticket.locked,
     })?;
 
-    let (batcher, batcher_handle) = ArchiveBatcher::spawn(archive.clone(), initial_bitsets);
-    let bytes_done = Arc::new(AtomicU64::new(already_bytes));
-    let bytes_this_run = Arc::new(AtomicU64::new(0));
-    let files_done = Arc::new(AtomicUsize::new(completed_ids.len()));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (cap_4m, cap_1m, cap_tiny) = (12, 12, 64);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let (cap_4m, cap_1m, cap_tiny) = (32, 32, 256);
 
-    // Throttled 150ms telemetry loop reporting live connection_type & rtt_ms.
+    let buf_pool_4m = BufferPool::new(LARGE_CHUNK_SIZE, cap_4m);
+    let buf_pool_1m = BufferPool::new(MEDIUM_READ_CHUNK, cap_1m);
+    let buf_pool_tiny = BufferPool::new(TINY_READ_THRESHOLD as usize, cap_tiny);
+
+    let (batcher, batcher_handle) = ArchiveBatcher::spawn(archive.clone(), plan.initial_bitsets);
+    let bytes_done = Arc::new(AtomicU64::new(plan.already_bytes));
+    let bytes_this_run = Arc::new(AtomicU64::new(0));
+    let files_done = Arc::new(AtomicUsize::new(plan.completed_count));
+    let sanitized_paths = Arc::new(plan.sanitized_paths);
+
+    // Throttled 150ms telemetry + dynamic BDP receive window tuning loop.
     let telem_cancel = cancel.child_token();
     let telem_task = {
         let conn = conn.clone();
@@ -287,6 +492,7 @@ pub async fn receive_ticket(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut prev_bytes = bytes_done.load(Ordering::Acquire);
             let mut prev_at = Instant::now();
+            let mut last_recv_win = CONNECTION_RECEIVE_WINDOW as u64;
             loop {
                 tokio::select! {
                     _ = tc.cancelled() => break,
@@ -302,6 +508,7 @@ pub async fn receive_ticket(
                         prev_bytes = cur;
                         prev_at = now;
                         let telem = sample_connection_telemetry(&conn);
+                        tune_receive_window(&conn, telem, &mut last_recv_win);
                         events.on_progress(ProgressEvent {
                             transfer_id: tid.clone(),
                             bytes_done: cur,
@@ -318,261 +525,146 @@ pub async fn receive_ticket(
         })
     };
 
-    let init_telem = sample_connection_telemetry(&conn);
+    let work_cancel = cancel.child_token();
     let mut run_err: Option<TossError> = None;
+    let has_small = !plan.small_files.is_empty();
+    let has_large = !plan.large_files.is_empty();
 
-    // 1. Small files (<= 16 MiB) — Zero-stall persistent pipelining (8 direct / 4 relay).
-    if !small_files.is_empty() && !cancel.is_cancelled() {
-        let worker_count = small_stream_count(init_telem.connection_type).min(small_files.len());
-        let mut buckets: Vec<Vec<ManifestFile>> = (0..worker_count).map(|_| Vec::new()).collect();
-        for (idx, f) in small_files.into_iter().enumerate() {
-            buckets[idx % worker_count].push(f);
-        }
-
-        let mut handles = Vec::with_capacity(buckets.len());
-        for bucket in buckets {
-            if bucket.is_empty() {
-                continue;
-            }
-            let conn = conn.clone();
-            let sid = ticket.session_id;
-            let tid = tid.clone();
-            let paths = sanitized_paths.clone();
-            let batcher = batcher.clone();
-            let events = events.clone();
-            let bytes_done = bytes_done.clone();
-            let bytes_this_run = bytes_this_run.clone();
-            let files_done = files_done.clone();
-            let cancel = cancel.clone();
-            handles.push(tokio::spawn(async move {
-                receive_small_bucket(
-                    conn,
-                    sid,
-                    tid,
-                    bucket,
-                    paths,
-                    batcher,
-                    events,
-                    bytes_done,
-                    bytes_this_run,
-                    files_done,
-                    cancel,
-                )
-                .await
-            }));
-        }
-
-        for h in handles {
-            match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if run_err.is_none() {
-                        run_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    if run_err.is_none() {
-                        run_err = Some(TossError::TaskJoin(e.to_string()));
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Large files (> 16 MiB) — Multi-stream 4 MiB chunk slicing (6 direct / 2 relay).
-    if run_err.is_none() && !cancel.is_cancelled() {
-        for (file_meta, missing_chunks, total_chunks) in large_files {
-            if cancel.is_cancelled() {
-                run_err = Some(TossError::Canceled);
-                break;
-            }
-            let Some(final_path) = sanitized_paths.get(&file_meta.file_id).cloned() else {
-                continue;
-            };
-            let part_path = part_path_for(&final_path);
-
-            // Pre-allocate .part file to exact size.
-            let prealloc_path = part_path.clone();
-            let target_len = file_meta.size;
-            let part_file = tokio::task::spawn_blocking(move || -> TossResult<Arc<File>> {
-                let f = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&prealloc_path)?;
-                let cur_len = f.metadata()?.len();
-                if cur_len != target_len {
-                    f.set_len(target_len)?;
-                }
-                Ok(Arc::new(f))
-            })
+    if init_telem.connection_type.is_relay() {
+        // Relay: finish small files first, then large files so a single relay link isn't fragmented.
+        if has_small && !work_cancel.is_cancelled() {
+            if let Err(e) = run_small_files(
+                conn.clone(),
+                ticket.session_id,
+                tid.clone(),
+                plan.small_files,
+                sanitized_paths.clone(),
+                batcher.clone(),
+                events.clone(),
+                bytes_done.clone(),
+                bytes_this_run.clone(),
+                files_done.clone(),
+                buf_pool_1m.clone(),
+                buf_pool_tiny.clone(),
+                small_stream_count(init_telem.connection_type),
+                work_cancel.clone(),
+            )
             .await
-            .map_err(|e| TossError::TaskJoin(e.to_string()))??;
-
-            if !missing_chunks.is_empty() {
-                let queue = Arc::new(Mutex::new(VecDeque::from(missing_chunks)));
-                let telem = sample_connection_telemetry(&conn);
-                let workers = large_stream_count(telem.connection_type);
-                let mut handles = Vec::with_capacity(workers);
-
-                for _ in 0..workers {
-                    let conn = conn.clone();
-                    let sid = ticket.session_id;
-                    let tid = tid.clone();
-                    let fid = file_meta.file_id;
-                    let fsize = file_meta.size;
-                    let q = queue.clone();
-                    let file = part_file.clone();
-                    let batcher = batcher.clone();
-                    let bytes_done = bytes_done.clone();
-                    let bytes_this_run = bytes_this_run.clone();
-                    let cancel = cancel.clone();
-
-                    handles.push(tokio::spawn(async move {
-                        loop {
-                            if cancel.is_cancelled() {
-                                return Err(TossError::Canceled);
-                            }
-                            let next_chunk = match q.lock() {
-                                Ok(mut g) => g.pop_front(),
-                                Err(p) => p.into_inner().pop_front(),
-                            };
-                            let Some(chunk_idx) = next_chunk else {
-                                break;
-                            };
-                            let expected_len = chunk_len_for_index(fsize, chunk_idx)
-                                .ok_or(TossError::ChunkCorrupted {
-                                    file_id: fid,
-                                    chunk_index: chunk_idx,
-                                })?;
-
-                            let (mut send, mut recv) = conn
-                                .open_bi()
-                                .await
-                                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-                            write_postcard_frame(
-                                &mut send,
-                                &StreamHello::LargeChunk {
-                                    session_id: sid,
-                                    file_id: fid,
-                                    chunk_index: chunk_idx,
-                                },
-                            )
-                            .await?;
-                            let _ = send.finish();
-
-                            let mut hdr = [0u8; 16];
-                            recv.read_exact(&mut hdr)
-                                .await
-                                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-                            let r_fid = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-                            let r_idx = u64::from_le_bytes([
-                                hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11],
-                            ]);
-                            let r_len =
-                                u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-                            if r_fid != fid || r_idx != chunk_idx || r_len != expected_len {
-                                return Err(TossError::ChunkCorrupted {
-                                    file_id: fid,
-                                    chunk_index: chunk_idx,
-                                });
-                            }
-
-                            let mut buf = vec![0u8; r_len];
-                            recv.read_exact(&mut buf)
-                                .await
-                                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-                            let mut expected_hash = [0u8; 32];
-                            recv.read_exact(&mut expected_hash)
-                                .await
-                                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-
-                            let offset = chunk_idx.saturating_mul(LARGE_CHUNK_SIZE as u64);
-                            let f_clone = file.clone();
-                            tokio::task::spawn_blocking(move || -> TossResult<()> {
-                                let actual_hash = *blake3::hash(&buf).as_bytes();
-                                if actual_hash != expected_hash {
-                                    return Err(TossError::ChunkCorrupted {
-                                        file_id: fid,
-                                        chunk_index: chunk_idx,
-                                    });
-                                }
-                                write_exact_at(&f_clone, offset, &buf)?;
-                                Ok(())
-                            })
-                            .await
-                            .map_err(|e| TossError::TaskJoin(e.to_string()))??;
-
-                            batcher.mark_chunk(ChunkBitsetUpdate {
-                                transfer_id: tid.clone(),
-                                file_id: fid,
-                                total_chunks,
-                                chunk_index: chunk_idx,
-                            });
-                            bytes_done.fetch_add(r_len as u64, Ordering::Relaxed);
-                            bytes_this_run.fetch_add(r_len as u64, Ordering::Relaxed);
-                        }
-                        Ok(())
-                    }));
-                }
-
-                for h in handles {
-                    match h.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            if run_err.is_none() {
-                                run_err = Some(e);
-                            }
-                        }
-                        Err(e) => {
-                            if run_err.is_none() {
-                                run_err = Some(TossError::TaskJoin(e.to_string()));
-                            }
-                        }
-                    }
-                }
+            {
+                run_err = Some(e);
             }
-
-            // Explicitly flush and drop the file handle before atomic rename on Windows.
-            let _ = part_file.sync_data();
-            drop(part_file);
-
-            if run_err.is_some() {
-                break;
+        }
+        if run_err.is_none() && has_large && !work_cancel.is_cancelled() {
+            if let Err(e) = run_large_files(
+                conn.clone(),
+                ticket.session_id,
+                tid.clone(),
+                plan.large_files,
+                sanitized_paths.clone(),
+                batcher.clone(),
+                events.clone(),
+                bytes_done.clone(),
+                bytes_this_run.clone(),
+                files_done.clone(),
+                buf_pool_4m.clone(),
+                large_stream_count(init_telem.connection_type),
+                work_cancel.clone(),
+            )
+            .await
+            {
+                run_err = Some(e);
             }
-            if cancel.is_cancelled() {
-                run_err = Some(TossError::Canceled);
-                break;
-            }
-
-            let pp = part_path.clone();
-            let fp = final_path.clone();
-            tokio::task::spawn_blocking(move || atomic_replace(&pp, &fp))
-                .await
-                .map_err(|e| TossError::TaskJoin(e.to_string()))??;
-
-            batcher.clear_bitset(tid.clone(), file_meta.file_id);
-            batcher.complete_item(ItemCompletion {
-                transfer_id: tid.clone(),
-                file_id: file_meta.file_id,
-                relative_path: file_meta.relative_path.clone(),
-                file_size: file_meta.size,
-                blake3_hex: String::new(),
-            });
-            files_done.fetch_add(1, Ordering::Relaxed);
-            events.on_file_ready(FileReadyEvent {
-                transfer_id: tid.clone(),
-                file_id: file_meta.file_id,
-                relative_path: file_meta.relative_path.clone(),
-                full_path: final_path.to_string_lossy().to_string(),
-                size: file_meta.size,
-            });
+        }
+    } else if has_small && has_large {
+        // LAN / Direct: overlap small-file pipelining and large-file work-stealing ranges concurrently.
+        let small_workers = small_stream_count(init_telem.connection_type);
+        let large_workers = large_stream_count(init_telem.connection_type);
+        let (small_res, large_res) = tokio::join!(
+            run_small_files(
+                conn.clone(),
+                ticket.session_id,
+                tid.clone(),
+                plan.small_files,
+                sanitized_paths.clone(),
+                batcher.clone(),
+                events.clone(),
+                bytes_done.clone(),
+                bytes_this_run.clone(),
+                files_done.clone(),
+                buf_pool_1m.clone(),
+                buf_pool_tiny.clone(),
+                small_workers,
+                work_cancel.clone(),
+            ),
+            run_large_files(
+                conn.clone(),
+                ticket.session_id,
+                tid.clone(),
+                plan.large_files,
+                sanitized_paths.clone(),
+                batcher.clone(),
+                events.clone(),
+                bytes_done.clone(),
+                bytes_this_run.clone(),
+                files_done.clone(),
+                buf_pool_4m.clone(),
+                large_workers,
+                work_cancel.clone(),
+            ),
+        );
+        if let Err(e) = small_res {
+            run_err = Some(e);
+        } else if let Err(e) = large_res {
+            run_err = Some(e);
+        }
+    } else if has_small {
+        if let Err(e) = run_small_files(
+            conn.clone(),
+            ticket.session_id,
+            tid.clone(),
+            plan.small_files,
+            sanitized_paths.clone(),
+            batcher.clone(),
+            events.clone(),
+            bytes_done.clone(),
+            bytes_this_run.clone(),
+            files_done.clone(),
+            buf_pool_1m.clone(),
+            buf_pool_tiny.clone(),
+            small_stream_count(init_telem.connection_type),
+            work_cancel.clone(),
+        )
+        .await
+        {
+            run_err = Some(e);
+        }
+    } else if has_large {
+        if let Err(e) = run_large_files(
+            conn.clone(),
+            ticket.session_id,
+            tid.clone(),
+            plan.large_files,
+            sanitized_paths.clone(),
+            batcher.clone(),
+            events.clone(),
+            bytes_done.clone(),
+            bytes_this_run.clone(),
+            files_done.clone(),
+            buf_pool_4m.clone(),
+            large_stream_count(init_telem.connection_type),
+            work_cancel.clone(),
+        )
+        .await
+        {
+            run_err = Some(e);
         }
     }
 
     telem_cancel.cancel();
     let _ = telem_task.await;
+
+    // Sample live telemetry BEFORE closing the endpoint.
+    let final_telem = sample_connection_telemetry(&conn);
 
     // Strictly flush batched SQLite writes before returning (even on cancel/error!).
     let _ = batcher.flush().await;
@@ -598,7 +690,6 @@ pub async fn receive_ticket(
     }
 
     // Emit final 100% progress event.
-    let final_telem = sample_connection_telemetry(&conn);
     events.on_progress(ProgressEvent {
         transfer_id: tid.clone(),
         bytes_done: final_bytes,
@@ -620,17 +711,456 @@ pub async fn receive_ticket(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn receive_small_bucket(
+async fn run_small_files(
     conn: Connection,
     session_id: [u8; 16],
     transfer_id: String,
-    bucket: Vec<ManifestFile>,
-    paths: HashMap<u32, PathBuf>,
+    small_files: Vec<ManifestFile>,
+    paths: Arc<HashMap<u32, PathBuf>>,
     batcher: ArchiveBatcher,
     events: Arc<dyn TransferEvents>,
     bytes_done: Arc<AtomicU64>,
     bytes_this_run: Arc<AtomicU64>,
     files_done: Arc<AtomicUsize>,
+    buf_pool_1m: BufferPool,
+    buf_pool_tiny: BufferPool,
+    max_workers: usize,
+    cancel: CancellationToken,
+) -> TossResult<()> {
+    let worker_count = max_workers.max(1).min(small_files.len());
+    let mut buckets: Vec<Vec<ManifestFile>> = (0..worker_count).map(|_| Vec::new()).collect();
+    for (idx, f) in small_files.into_iter().enumerate() {
+        buckets[idx % worker_count].push(f);
+    }
+
+    let mut handles = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        if bucket.is_empty() {
+            continue;
+        }
+        let conn = conn.clone();
+        let tid = transfer_id.clone();
+        let paths = paths.clone();
+        let batcher = batcher.clone();
+        let events = events.clone();
+        let bytes_done = bytes_done.clone();
+        let bytes_this_run = bytes_this_run.clone();
+        let files_done = files_done.clone();
+        let pool_1m = buf_pool_1m.clone();
+        let pool_tiny = buf_pool_tiny.clone();
+        let cancel = cancel.clone();
+        handles.push(tokio::spawn(async move {
+            receive_small_bucket(
+                conn,
+                session_id,
+                tid,
+                bucket,
+                paths,
+                batcher,
+                events,
+                bytes_done,
+                bytes_this_run,
+                files_done,
+                pool_1m,
+                pool_tiny,
+                cancel,
+            )
+            .await
+        }));
+    }
+
+    let mut first_err: Option<TossError> = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                    cancel.cancel();
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(TossError::TaskJoin(e.to_string()));
+                    cancel.cancel();
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_large_files(
+    conn: Connection,
+    session_id: [u8; 16],
+    transfer_id: String,
+    large_files: Vec<(ManifestFile, Vec<u64>, u64)>,
+    paths: Arc<HashMap<u32, PathBuf>>,
+    batcher: ArchiveBatcher,
+    events: Arc<dyn TransferEvents>,
+    bytes_done: Arc<AtomicU64>,
+    bytes_this_run: Arc<AtomicU64>,
+    files_done: Arc<AtomicUsize>,
+    buf_pool_4m: BufferPool,
+    max_workers: usize,
+    cancel: CancellationToken,
+) -> TossResult<()> {
+    // Pre-allocate .part files and finalize any files that already have 0 missing chunks.
+    let prep = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(
+            move || -> TossResult<(Vec<(Arc<LargeFileState>, Vec<u64>)>, Vec<Arc<LargeFileState>>)> {
+                let mut active = Vec::new();
+                let mut ready_now = Vec::new();
+                for (file_meta, missing_chunks, total_chunks) in large_files {
+                    let Some(final_path) = paths.get(&file_meta.file_id).cloned() else {
+                        continue;
+                    };
+                    let part_path = part_path_for(&final_path);
+                    let f = OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&part_path)?;
+                    if f.metadata()?.len() != file_meta.size {
+                        f.set_len(file_meta.size)?;
+                    }
+                    let state = Arc::new(LargeFileState {
+                        file_meta,
+                        total_chunks,
+                        part_path,
+                        final_path,
+                        part_file: RwLock::new(Some(f)),
+                        remaining_chunks: AtomicUsize::new(missing_chunks.len()),
+                    });
+                    if missing_chunks.is_empty() {
+                        ready_now.push(state);
+                    } else {
+                        active.push((state, missing_chunks));
+                    }
+                }
+                Ok((active, ready_now))
+            },
+        )
+        .await
+        .map_err(|e| TossError::TaskJoin(e.to_string()))??
+    };
+
+    for st in prep.1 {
+        finalize_large_file(&st, &transfer_id, &batcher, &events, &files_done)?;
+    }
+    if prep.0.is_empty() {
+        return Ok(());
+    }
+
+    let total_missing: u64 = prep.0.iter().map(|(_, m)| m.len() as u64).sum();
+    let workers = max_workers.max(1).min(total_missing.max(1) as usize);
+    let seg_len: u64 = if workers <= 1 {
+        u64::MAX
+    } else {
+        total_missing
+            .div_ceil((workers as u64) * 2)
+            .clamp(4, 16)
+    };
+
+    let mut tasks = VecDeque::new();
+    for (state, missing) in prep.0 {
+        for (start, end) in coalesce_contiguous_ranges(&missing) {
+            let mut cur = start;
+            while cur < end {
+                let next_end = cur.saturating_add(seg_len).min(end);
+                tasks.push_back(LargeRangeTask {
+                    file: state.clone(),
+                    start_chunk: cur,
+                    end_chunk: next_end,
+                });
+                cur = next_end;
+            }
+        }
+    }
+
+    let actual_workers = workers.min(tasks.len());
+    let queue = Arc::new(Mutex::new(tasks));
+    let mut handles = Vec::with_capacity(actual_workers);
+
+    for _ in 0..actual_workers {
+        let conn = conn.clone();
+        let tid = transfer_id.clone();
+        let q = queue.clone();
+        let batcher = batcher.clone();
+        let events = events.clone();
+        let bytes_done = bytes_done.clone();
+        let bytes_this_run = bytes_this_run.clone();
+        let files_done = files_done.clone();
+        let pool = buf_pool_4m.clone();
+        let cancel = cancel.clone();
+
+        handles.push(tokio::spawn(async move {
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(TossError::Canceled);
+                }
+                let next = match q.lock() {
+                    Ok(mut g) => g.pop_front(),
+                    Err(p) => p.into_inner().pop_front(),
+                };
+                let Some(range_task) = next else {
+                    break;
+                };
+                if let Err(e) = receive_large_range(
+                    &conn,
+                    session_id,
+                    &tid,
+                    range_task,
+                    &batcher,
+                    &events,
+                    &bytes_done,
+                    &bytes_this_run,
+                    &files_done,
+                    &pool,
+                    &cancel,
+                )
+                .await
+                {
+                    cancel.cancel();
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }));
+    }
+
+    let mut first_err: Option<TossError> = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                    cancel.cancel();
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(TossError::TaskJoin(e.to_string()));
+                    cancel.cancel();
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn finalize_large_file(
+    st: &LargeFileState,
+    transfer_id: &str,
+    batcher: &ArchiveBatcher,
+    events: &Arc<dyn TransferEvents>,
+    files_done: &AtomicUsize,
+) -> TossResult<()> {
+    let maybe_file = match st.part_file.write() {
+        Ok(mut g) => g.take(),
+        Err(p) => p.into_inner().take(),
+    };
+    if let Some(file) = maybe_file {
+        let _ = file.sync_data();
+        drop(file);
+    }
+    atomic_replace(&st.part_path, &st.final_path)?;
+    batcher.clear_bitset(transfer_id.to_string(), st.file_meta.file_id);
+    batcher.complete_item(ItemCompletion {
+        transfer_id: transfer_id.to_string(),
+        file_id: st.file_meta.file_id,
+        relative_path: st.file_meta.relative_path.clone(),
+        file_size: st.file_meta.size,
+        blake3_hex: String::new(),
+    });
+    files_done.fetch_add(1, Ordering::Relaxed);
+    events.on_file_ready(FileReadyEvent {
+        transfer_id: transfer_id.to_string(),
+        file_id: st.file_meta.file_id,
+        relative_path: st.file_meta.relative_path.clone(),
+        full_path: st.final_path.to_string_lossy().to_string(),
+        size: st.file_meta.size,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_large_range(
+    conn: &Connection,
+    session_id: [u8; 16],
+    transfer_id: &str,
+    task: LargeRangeTask,
+    batcher: &ArchiveBatcher,
+    events: &Arc<dyn TransferEvents>,
+    bytes_done: &Arc<AtomicU64>,
+    bytes_this_run: &Arc<AtomicU64>,
+    files_done: &Arc<AtomicUsize>,
+    pool: &BufferPool,
+    cancel: &CancellationToken,
+) -> TossResult<()> {
+    let file_id = task.file.file_meta.file_id;
+    let file_size = task.file.file_meta.size;
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+    write_postcard_frame(
+        &mut send,
+        &StreamHello::LargeRange {
+            session_id,
+            file_id,
+            start_chunk: task.start_chunk,
+            end_chunk: task.end_chunk,
+        },
+    )
+    .await?;
+    let _ = send.finish();
+
+    // Pipeline BLAKE3 verification + seek_write/write_at off the async network loop.
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<(u64, PooledBuf, usize, [u8; 32])>(LARGE_WRITER_DEPTH);
+    let writer_file = task.file.clone();
+    let writer_tid = transfer_id.to_string();
+    let writer_batcher = batcher.clone();
+    let writer_events = events.clone();
+    let writer_bytes_done = bytes_done.clone();
+    let writer_bytes_run = bytes_this_run.clone();
+    let writer_files_done = files_done.clone();
+    let writer_cancel = cancel.clone();
+
+    let writer = tokio::task::spawn_blocking(move || -> TossResult<()> {
+        while let Some((chunk_idx, buf, len, expected_hash)) = rx.blocking_recv() {
+            if writer_cancel.is_cancelled() {
+                return Err(TossError::Canceled);
+            }
+            let actual_hash = *blake3::hash(&buf[..len]).as_bytes();
+            if actual_hash != expected_hash {
+                return Err(TossError::ChunkCorrupted {
+                    file_id,
+                    chunk_index: chunk_idx,
+                });
+            }
+            let offset = chunk_idx.saturating_mul(LARGE_CHUNK_SIZE as u64);
+            {
+                let guard = match writer_file.part_file.read() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let f = guard
+                    .as_ref()
+                    .ok_or_else(|| TossError::Engine("part file closed early".into()))?;
+                write_exact_at(f, offset, &buf[..len])?;
+            }
+            drop(buf);
+
+            writer_batcher.mark_chunk(ChunkBitsetUpdate {
+                transfer_id: writer_tid.clone(),
+                file_id,
+                total_chunks: writer_file.total_chunks,
+                chunk_index: chunk_idx,
+            });
+            writer_bytes_done.fetch_add(len as u64, Ordering::Relaxed);
+            writer_bytes_run.fetch_add(len as u64, Ordering::Relaxed);
+
+            if writer_file.remaining_chunks.fetch_sub(1, Ordering::AcqRel) == 1 {
+                finalize_large_file(
+                    &writer_file,
+                    &writer_tid,
+                    &writer_batcher,
+                    &writer_events,
+                    &writer_files_done,
+                )?;
+            }
+        }
+        Ok(())
+    });
+
+    let mut read_err: Option<TossError> = None;
+    for chunk_idx in task.start_chunk..task.end_chunk {
+        if cancel.is_cancelled() {
+            read_err = Some(TossError::Canceled);
+            break;
+        }
+        let expected_len = match chunk_len_for_index(file_size, chunk_idx) {
+            Some(l) => l,
+            None => {
+                read_err = Some(TossError::ChunkCorrupted {
+                    file_id,
+                    chunk_index: chunk_idx,
+                });
+                break;
+            }
+        };
+
+        let mut hdr = [0u8; 16];
+        if let Err(e) = recv.read_exact(&mut hdr).await {
+            read_err = Some(TossError::ConnectionFailed(e.to_string()));
+            break;
+        }
+        let r_fid = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let r_idx = u64::from_le_bytes([
+            hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11],
+        ]);
+        let r_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+        if r_fid != file_id || r_idx != chunk_idx || r_len != expected_len {
+            read_err = Some(TossError::ChunkCorrupted {
+                file_id,
+                chunk_index: chunk_idx,
+            });
+            break;
+        }
+
+        let mut buf = pool.acquire_len(r_len);
+        if let Err(e) = recv.read_exact(&mut buf[..r_len]).await {
+            read_err = Some(TossError::ConnectionFailed(e.to_string()));
+            break;
+        }
+        let mut expected_hash = [0u8; 32];
+        if let Err(e) = recv.read_exact(&mut expected_hash).await {
+            read_err = Some(TossError::ConnectionFailed(e.to_string()));
+            break;
+        }
+
+        if tx.send((chunk_idx, buf, r_len, expected_hash)).await.is_err() {
+            break;
+        }
+    }
+
+    drop(tx);
+    let writer_res = writer
+        .await
+        .map_err(|e| TossError::TaskJoin(e.to_string()))?;
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    writer_res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_small_bucket(
+    conn: Connection,
+    session_id: [u8; 16],
+    transfer_id: String,
+    bucket: Vec<ManifestFile>,
+    paths: Arc<HashMap<u32, PathBuf>>,
+    batcher: ArchiveBatcher,
+    events: Arc<dyn TransferEvents>,
+    bytes_done: Arc<AtomicU64>,
+    bytes_this_run: Arc<AtomicU64>,
+    files_done: Arc<AtomicUsize>,
+    pool_1m: BufferPool,
+    pool_tiny: BufferPool,
     cancel: CancellationToken,
 ) -> TossResult<()> {
     let file_ids: Vec<u32> = bucket.iter().map(|f| f.file_id).collect();
@@ -650,103 +1180,273 @@ async fn receive_small_bucket(
     .await?;
     let _ = send.finish();
 
-    let mut read_buf = vec![0u8; 256 * 1024];
+    // Dedicated blocking writer overlaps BLAKE3 + file create/write/flush/rename with QUIC reads.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SmallWriteCmd>(SMALL_WRITER_DEPTH);
+    let w_tid = transfer_id.clone();
+    let w_batcher = batcher.clone();
+    let w_events = events.clone();
+    let w_bytes_done = bytes_done.clone();
+    let w_bytes_run = bytes_this_run.clone();
+    let w_files_done = files_done.clone();
+    let w_cancel = cancel.clone();
+
+    let writer = tokio::task::spawn_blocking(move || -> TossResult<()> {
+        let mut active_medium: Option<(
+            ManifestFile,
+            PathBuf,
+            PathBuf,
+            BufWriter<File>,
+            blake3::Hasher,
+        )> = None;
+
+        while let Some(cmd) = rx.blocking_recv() {
+            if w_cancel.is_cancelled() {
+                if let Some((_, pp, _, writer, _)) = active_medium.take() {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&pp);
+                }
+                return Err(TossError::Canceled);
+            }
+            match cmd {
+                SmallWriteCmd::TinyBatch(items) => {
+                    for item in items {
+                        let data_slice = item
+                            .data
+                            .as_deref()
+                            .map(|b| &b[..item.len])
+                            .unwrap_or(&[]);
+                        let actual = blake3::hash(data_slice);
+                        if actual.as_bytes() != &item.expected_hash {
+                            drop(item.data);
+                            return Err(TossError::FileCorrupted {
+                                file_id: item.meta.file_id,
+                            });
+                        }
+                        {
+                            let mut f = OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(true)
+                                .open(&item.part_path)?;
+                            if !data_slice.is_empty() {
+                                f.write_all(data_slice)?;
+                            }
+                        }
+                        drop(item.data);
+                        atomic_replace(&item.part_path, &item.final_path)?;
+
+                        w_batcher.complete_item(ItemCompletion {
+                            transfer_id: w_tid.clone(),
+                            file_id: item.meta.file_id,
+                            relative_path: item.meta.relative_path.clone(),
+                            file_size: item.meta.size,
+                            blake3_hex: actual.to_hex().to_string(),
+                        });
+                        w_bytes_done.fetch_add(item.meta.size, Ordering::Relaxed);
+                        w_bytes_run.fetch_add(item.meta.size, Ordering::Relaxed);
+                        w_files_done.fetch_add(1, Ordering::Relaxed);
+                        w_events.on_file_ready(FileReadyEvent {
+                            transfer_id: w_tid.clone(),
+                            file_id: item.meta.file_id,
+                            relative_path: item.meta.relative_path,
+                            full_path: item.final_path.to_string_lossy().to_string(),
+                            size: item.meta.size,
+                        });
+                    }
+                }
+                SmallWriteCmd::BeginMedium {
+                    meta,
+                    part_path,
+                    final_path,
+                    size,
+                } => {
+                    let buf_cap = (size as usize).clamp(4096, SMALL_BUF_WRITER_SIZE);
+                    let f = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&part_path)?;
+                    let bw = BufWriter::with_capacity(buf_cap, f);
+                    active_medium = Some((meta, part_path, final_path, bw, blake3::Hasher::new()));
+                }
+                SmallWriteCmd::MediumChunk(buf, len) => {
+                    if let Some((_, _, _, ref mut bw, ref mut hasher)) = active_medium {
+                        hasher.update(&buf[..len]);
+                        bw.write_all(&buf[..len])?;
+                        w_bytes_done.fetch_add(len as u64, Ordering::Relaxed);
+                        w_bytes_run.fetch_add(len as u64, Ordering::Relaxed);
+                    }
+                    drop(buf);
+                }
+                SmallWriteCmd::EndMedium { expected_hash } => {
+                    if let Some((meta, part_path, final_path, mut bw, hasher)) = active_medium.take()
+                    {
+                        let actual = hasher.finalize();
+                        bw.flush()?;
+                        drop(bw);
+                        if actual.as_bytes() != &expected_hash {
+                            let _ = std::fs::remove_file(&part_path);
+                            return Err(TossError::FileCorrupted {
+                                file_id: meta.file_id,
+                            });
+                        }
+                        atomic_replace(&part_path, &final_path)?;
+                        w_batcher.complete_item(ItemCompletion {
+                            transfer_id: w_tid.clone(),
+                            file_id: meta.file_id,
+                            relative_path: meta.relative_path.clone(),
+                            file_size: meta.size,
+                            blake3_hex: actual.to_hex().to_string(),
+                        });
+                        w_files_done.fetch_add(1, Ordering::Relaxed);
+                        w_events.on_file_ready(FileReadyEvent {
+                            transfer_id: w_tid.clone(),
+                            file_id: meta.file_id,
+                            relative_path: meta.relative_path,
+                            full_path: final_path.to_string_lossy().to_string(),
+                            size: meta.size,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some((_, pp, _, bw, _)) = active_medium.take() {
+            drop(bw);
+            let _ = std::fs::remove_file(&pp);
+        }
+        Ok(())
+    });
+
+    let mut tiny_batch: Vec<TinyWriteItem> = Vec::with_capacity(TINY_WRITER_BATCH);
+    let mut read_err: Option<TossError> = None;
 
     for expected_id in file_ids {
         if cancel.is_cancelled() {
-            return Err(TossError::Canceled);
+            read_err = Some(TossError::Canceled);
+            break;
         }
-        let meta = by_id
-            .get(&expected_id)
-            .ok_or_else(|| TossError::ProtocolMismatch("missing bucket item".into()))?;
-        let final_path = paths
-            .get(&expected_id)
-            .ok_or_else(|| TossError::ProtocolMismatch("missing target path".into()))?;
+        let Some(meta) = by_id.get(&expected_id) else {
+            read_err = Some(TossError::ProtocolMismatch("missing bucket item".into()));
+            break;
+        };
+        let Some(final_path) = paths.get(&expected_id) else {
+            read_err = Some(TossError::ProtocolMismatch("missing target path".into()));
+            break;
+        };
         let part_path = part_path_for(final_path);
 
         let mut hdr = [0u8; 12];
-        recv.read_exact(&mut hdr)
-            .await
-            .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
+        if let Err(e) = recv.read_exact(&mut hdr).await {
+            read_err = Some(TossError::ConnectionFailed(e.to_string()));
+            break;
+        }
         let r_id = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let r_size = u64::from_le_bytes([
             hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11],
         ]);
         if r_id != expected_id || r_size != meta.size {
-            return Err(TossError::ProtocolMismatch(format!(
+            read_err = Some(TossError::ProtocolMismatch(format!(
                 "small stream mismatch got id={r_id} size={r_size}, expected id={expected_id} size={}",
                 meta.size
             )));
+            break;
         }
 
-        // Write through a 4 MiB BufWriter (capped to file size so tiny files stay light).
-        let buf_cap = (meta.size as usize).clamp(4096, SMALL_BUF_WRITER_SIZE);
-        let pp = part_path.clone();
-        let mut writer = tokio::task::spawn_blocking(move || -> TossResult<BufWriter<File>> {
-            let f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&pp)?;
-            Ok(BufWriter::with_capacity(buf_cap, f))
-        })
-        .await
-        .map_err(|e| TossError::TaskJoin(e.to_string()))??;
-
-        let mut hasher = blake3::Hasher::new();
-        let mut remaining = r_size;
-        while remaining > 0 {
-            if cancel.is_cancelled() {
-                drop(writer);
-                let _ = std::fs::remove_file(&part_path);
-                return Err(TossError::Canceled);
+        if r_size <= TINY_READ_THRESHOLD {
+            let len = r_size as usize;
+            let data = if len > 0 {
+                let mut buf = pool_tiny.acquire_len(len);
+                if let Err(e) = recv.read_exact(&mut buf[..len]).await {
+                    read_err = Some(TossError::ConnectionFailed(e.to_string()));
+                    break;
+                }
+                Some(buf)
+            } else {
+                None
+            };
+            let mut expected_hash = [0u8; 32];
+            if let Err(e) = recv.read_exact(&mut expected_hash).await {
+                read_err = Some(TossError::ConnectionFailed(e.to_string()));
+                break;
             }
-            let want = remaining.min(read_buf.len() as u64) as usize;
-            recv.read_exact(&mut read_buf[..want])
-                .await
-                .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-            hasher.update(&read_buf[..want]);
-            writer.write_all(&read_buf[..want])?;
-            remaining -= want as u64;
-            bytes_done.fetch_add(want as u64, Ordering::Relaxed);
-            bytes_this_run.fetch_add(want as u64, Ordering::Relaxed);
-        }
-
-        let mut expected_hash = [0u8; 32];
-        recv.read_exact(&mut expected_hash)
-            .await
-            .map_err(|e| TossError::ConnectionFailed(e.to_string()))?;
-        let actual = hasher.finalize();
-
-        // Flush and explicitly drop handle immediately before atomic rename (Windows safe).
-        writer.flush()?;
-        drop(writer);
-
-        if actual.as_bytes() != &expected_hash {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(TossError::FileCorrupted {
-                file_id: expected_id,
+            tiny_batch.push(TinyWriteItem {
+                meta: meta.clone(),
+                part_path,
+                final_path: final_path.clone(),
+                data,
+                len,
+                expected_hash,
             });
+            if tiny_batch.len() >= TINY_WRITER_BATCH {
+                let to_send = std::mem::replace(&mut tiny_batch, Vec::with_capacity(TINY_WRITER_BATCH));
+                if tx.send(SmallWriteCmd::TinyBatch(to_send)).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            if !tiny_batch.is_empty() {
+                let to_send = std::mem::replace(&mut tiny_batch, Vec::with_capacity(TINY_WRITER_BATCH));
+                if tx.send(SmallWriteCmd::TinyBatch(to_send)).await.is_err() {
+                    break;
+                }
+            }
+            if tx
+                .send(SmallWriteCmd::BeginMedium {
+                    meta: meta.clone(),
+                    part_path,
+                    final_path: final_path.clone(),
+                    size: r_size,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let mut remaining = r_size;
+            while remaining > 0 {
+                if cancel.is_cancelled() {
+                    read_err = Some(TossError::Canceled);
+                    break;
+                }
+                let want = remaining.min(MEDIUM_READ_CHUNK as u64) as usize;
+                let mut buf = pool_1m.acquire_len(want);
+                if let Err(e) = recv.read_exact(&mut buf[..want]).await {
+                    read_err = Some(TossError::ConnectionFailed(e.to_string()));
+                    break;
+                }
+                remaining -= want as u64;
+                if tx.send(SmallWriteCmd::MediumChunk(buf, want)).await.is_err() {
+                    break;
+                }
+            }
+            if read_err.is_some() {
+                break;
+            }
+            let mut expected_hash = [0u8; 32];
+            if let Err(e) = recv.read_exact(&mut expected_hash).await {
+                read_err = Some(TossError::ConnectionFailed(e.to_string()));
+                break;
+            }
+            if tx
+                .send(SmallWriteCmd::EndMedium { expected_hash })
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
-
-        atomic_replace(&part_path, final_path)?;
-
-        batcher.complete_item(ItemCompletion {
-            transfer_id: transfer_id.clone(),
-            file_id: expected_id,
-            relative_path: meta.relative_path.clone(),
-            file_size: meta.size,
-            blake3_hex: actual.to_hex().to_string(),
-        });
-        files_done.fetch_add(1, Ordering::Relaxed);
-        events.on_file_ready(FileReadyEvent {
-            transfer_id: transfer_id.clone(),
-            file_id: expected_id,
-            relative_path: meta.relative_path.clone(),
-            full_path: final_path.to_string_lossy().to_string(),
-            size: meta.size,
-        });
     }
 
-    Ok(())
+    if read_err.is_none() && !tiny_batch.is_empty() {
+        let _ = tx.send(SmallWriteCmd::TinyBatch(tiny_batch)).await;
+    }
+    drop(tx);
+
+    let writer_res = writer
+        .await
+        .map_err(|e| TossError::TaskJoin(e.to_string()))?;
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    writer_res
 }

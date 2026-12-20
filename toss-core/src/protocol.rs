@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
@@ -14,9 +17,16 @@ pub const LARGE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Parallel stream counts per workload & path type.
 pub const DIRECT_LARGE_STREAMS: usize = 6;
+pub const WAN_DIRECT_LARGE_STREAMS: usize = 4;
 pub const RELAY_LARGE_STREAMS: usize = 2;
 pub const DIRECT_SMALL_STREAMS: usize = 8;
 pub const RELAY_SMALL_STREAMS: usize = 4;
+
+/// Tiny files (<= 256 KiB) are read in parallel windows and coalesced into `COALESCE_BUF_SIZE`.
+/// Medium files (256 KiB ..= 16 MiB) open their handle once and stream `MEDIUM_READ_CHUNK` blocks.
+pub const TINY_READ_THRESHOLD: u64 = 256 * 1024;
+pub const MEDIUM_READ_CHUNK: usize = 1024 * 1024;
+pub const COALESCE_BUF_SIZE: usize = 512 * 1024;
 
 /// Receiver `BufWriter` size for small-file pipelined streaming.
 pub const SMALL_BUF_WRITER_SIZE: usize = 4 * 1024 * 1024;
@@ -68,6 +78,14 @@ pub enum StreamHello {
     SmallBatch {
         session_id: [u8; 16],
         file_ids: Vec<u32>,
+    },
+    /// Request a contiguous range `[start_chunk..end_chunk)` of 4 MiB chunks streamed back-to-back
+    /// over a single persistent stream with zero per-chunk RTT stalls.
+    LargeRange {
+        session_id: [u8; 16],
+        file_id: u32,
+        start_chunk: u64,
+        end_chunk: u64,
     },
 }
 
@@ -272,13 +290,29 @@ pub fn check_disk_space(target_dir: &Path, needed_bytes: u64) -> TossResult<()> 
 
 /// Verifies every directory component under `root` is real (not a symlink/reparse point) and exists.
 pub fn ensure_safe_parent_dir(root: &Path, rel: &Path) -> TossResult<PathBuf> {
-    if is_reparse_or_symlink(root) {
-        return Err(TossError::UnsafePath(root.to_string_lossy().to_string()));
+    let mut cache = HashSet::new();
+    ensure_safe_parent_dir_cached(root, rel, &mut cache)
+}
+
+/// Cached variant avoiding repeated NTFS/POSIX stat syscalls across thousands of files sharing folders.
+pub fn ensure_safe_parent_dir_cached(
+    root: &Path,
+    rel: &Path,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> TossResult<PathBuf> {
+    if !verified_dirs.contains(root) {
+        if is_reparse_or_symlink(root) {
+            return Err(TossError::UnsafePath(root.to_string_lossy().to_string()));
+        }
+        verified_dirs.insert(root.to_path_buf());
     }
     let mut cur = root.to_path_buf();
     if let Some(parent) = rel.parent() {
         for comp in parent.components() {
             cur.push(comp);
+            if verified_dirs.contains(&cur) {
+                continue;
+            }
             if cur.exists() {
                 if is_reparse_or_symlink(&cur) || !cur.is_dir() {
                     return Err(TossError::UnsafePath(cur.to_string_lossy().to_string()));
@@ -286,6 +320,7 @@ pub fn ensure_safe_parent_dir(root: &Path, rel: &Path) -> TossResult<PathBuf> {
             } else {
                 std::fs::create_dir(&cur)?;
             }
+            verified_dirs.insert(cur.clone());
         }
     }
     Ok(cur.join(

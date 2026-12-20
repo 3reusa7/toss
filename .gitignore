@@ -9,6 +9,7 @@ src-tauri/gen/android/app/src/main/jniLibs/
 src-tauri/gen/android/local.properties
 release/
 release_v0.1.1/
+release_v0.2.1/
 release_prev/
 relase/
 .env

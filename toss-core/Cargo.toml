@@ -5,6 +5,9 @@ description = "Toss v2 Turbo shared P2P QUIC file transfer engine (Desktop + And
 edition = "2021"
 rust-version = "1.91"
 
+[features]
+net-sim = ["iroh/unstable-custom-transports"]
+
 [dependencies]
 blake3 = "1"
 bs58 = "0.5"
@@ -16,6 +19,7 @@ iroh = "1"
 iroh-mdns-address-lookup = "0.6"
 noq-proto = "1.7"
 postcard = { version = "1", features = ["use-std"] }
+rayon = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

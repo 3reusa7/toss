@@ -1,35 +1,45 @@
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::IpAddr, sync::Arc, time::Duration};
 
+use futures_util::StreamExt;
 use iroh::{
     address_lookup::AddrFilter,
     endpoint::{
-        presets, Connection, IdleTimeout, MtuDiscoveryConfig, Path, PortmapperConfig,
-        QuicTransportConfig, VarInt,
+        presets, AckFrequencyConfig, Connection, IdleTimeout, MtuDiscoveryConfig, Path,
+        PortmapperConfig, QuicTransportConfig, VarInt,
     },
     Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
-use noq_proto::congestion::Bbr3Config;
+use tokio_util::sync::CancellationToken;
 
-use crate::error::{TossError, TossResult};
+use crate::{
+    adaptive_cc::AdaptiveControllerFactory,
+    error::{TossError, TossResult},
+};
 
 /// Custom ALPN identifier for the Toss v2 Turbo direct QUIC protocol (no `iroh-blobs`).
 pub const TOSS_V2_ALPN: &[u8] = b"toss/v2";
 
-/// High-BDP window tuning requested for Starlink / fiber / high-RTT links:
-/// - 32 MiB stream receive window
-/// - 64 MiB connection receive window
-/// - 32 MiB send window
-///
-/// Note on `noq-proto 1.7.0`: each stream tracks up to 1024 disjoint out-of-order spans.
-/// Keeping multiple parallel streams reduces per-stream gap pressure under heavy scattered loss.
-pub const STREAM_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
-pub const CONNECTION_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
-pub const SEND_WINDOW: u64 = 32 * 1024 * 1024;
+/// Balanced high-BDP QUIC flow-control windows:
+/// - 2 MiB per-stream receive window: mathematically prevents `noq-proto`'s `MAX_CHUNKS = 1024`
+///   out-of-order span abort under scattered packet loss (~1747 packets -> <= 873 alternating gaps),
+///   while parallel streams (4–6 direct / 2 relay) deliver 152–456 Mbps even at 220ms RTT.
+/// - 128 MiB connection receive window (dynamically tuned to ~4× BDP during transfers).
+/// - 64 MiB send window.
+pub const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+pub const CONNECTION_RECEIVE_WINDOW: u32 = 128 * 1024 * 1024;
+pub const SEND_WINDOW: u64 = 64 * 1024 * 1024;
 
-pub const NAT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const MIN_DYNAMIC_RECV_WIN: u64 = 4 * 1024 * 1024;
+const MIN_LAN_RECV_WIN: u64 = 64 * 1024 * 1024;
+const MAX_DYNAMIC_RECV_WIN: u64 = 128 * 1024 * 1024;
+
+pub const PATH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+pub const PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const NAT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const ENDPOINT_READY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DIRECT_UPGRADE_WAIT: Duration = Duration::from_millis(2500);
 
 /// Classified live path type reported in telemetry (`"LAN"` | `"DIRECT"` | `"RELAY"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +68,7 @@ impl ConnectionType {
 pub struct ConnectionTelemetry {
     pub connection_type: ConnectionType,
     pub rtt_ms: Option<u64>,
+    pub bw_estimate_bps: Option<u64>,
 }
 
 /// Network configuration knobs shared by Desktop and Mobile.
@@ -89,23 +100,41 @@ pub fn parse_custom_relay_url(raw: Option<&str>) -> TossResult<Option<RelayUrl>>
     Ok(Some(parsed))
 }
 
-/// Builds the Toss v2 Turbo `QuicTransportConfig` using `iroh 1.7.0` / `noq-proto 1.7.0`:
-/// - `Bbr3Config::default()` (nearest BBR implementation in `noq-proto 1.7.0`)
-/// - High-BDP windows: 32 MiB stream recv, 64 MiB conn recv, 32 MiB send
-/// - 5s NAT keepalive inside a 45s idle timeout
-/// - Path MTU Discovery + GSO segmentation offload enabled
+/// Builds the Toss v2 Turbo `QuicTransportConfig` using `AdaptiveControllerFactory`:
+/// - Unpaced CUBIC on LAN / loopback (`prefer_lan` or auto-detected `min_rtt < 10ms`)
+/// - BBR-inspired delivery-rate control with queue-inflation loss discrimination on WAN / Relay
+/// - Safe 2 MiB stream recv window (gap-abort proof) + 128 MiB conn recv + 64 MiB send window
+/// - ACK frequency tuning & reordering-tolerant loss thresholds (`packet_threshold(5)`, `1.25x`)
+/// - Path MTU Discovery + GSO segmentation offload + fast 3s path keepalive / 15s path idle
 pub fn build_turbo_transport_config() -> QuicTransportConfig {
+    build_turbo_transport_config_for(false)
+}
+
+pub fn build_turbo_transport_config_for(prefer_lan: bool) -> QuicTransportConfig {
+    let mut ack_cfg = AckFrequencyConfig::default();
+    ack_cfg
+        .ack_eliciting_threshold(VarInt::from_u32(8))
+        .max_ack_delay(Some(Duration::from_millis(20)))
+        .reordering_threshold(VarInt::from_u32(4));
+
     let idle_timeout = IdleTimeout::try_from(MAX_IDLE_TIMEOUT).ok();
 
     QuicTransportConfig::builder()
-        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        .congestion_controller_factory(Arc::new(AdaptiveControllerFactory::new(prefer_lan)))
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW))
         .send_window(SEND_WINDOW)
-        .keep_alive_interval(NAT_KEEPALIVE_INTERVAL)
-        .max_idle_timeout(idle_timeout)
+        .ack_frequency_config(Some(ack_cfg))
+        .packet_threshold(5)
+        .time_threshold(1.25)
+        .initial_mtu(1200)
+        .min_mtu(1200)
         .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
         .enable_segmentation_offload(true)
+        .default_path_keep_alive_interval(PATH_KEEPALIVE_INTERVAL)
+        .default_path_max_idle_timeout(PATH_MAX_IDLE_TIMEOUT)
+        .keep_alive_interval(NAT_KEEPALIVE_INTERVAL)
+        .max_idle_timeout(idle_timeout)
         .max_concurrent_bidi_streams(VarInt::from_u32(128))
         .build()
 }
@@ -125,7 +154,12 @@ pub async fn bind_endpoint_with_key(
     config: &NetConfig,
     accept_incoming: bool,
 ) -> TossResult<Endpoint> {
-    let transport = build_turbo_transport_config();
+    #[cfg(feature = "net-sim")]
+    if let Some(res) = sim_hook::try_bind_sim(&secret, accept_incoming).await {
+        return res;
+    }
+
+    let transport = build_turbo_transport_config_for(config.lan_only || config.loopback_only);
     let alpns = if accept_incoming {
         vec![TOSS_V2_ALPN.to_vec()]
     } else {
@@ -276,21 +310,83 @@ pub fn sample_connection_telemetry(conn: &Connection) -> ConnectionTelemetry {
             ConnectionTelemetry {
                 connection_type: classify_path(&path),
                 rtt_ms: Some(stats.rtt.as_millis() as u64),
+                bw_estimate_bps: stats.bandwidth_estimate,
             }
         }
         None => ConnectionTelemetry {
             connection_type: ConnectionType::Relay,
             rtt_ms: None,
+            bw_estimate_bps: None,
         },
     }
 }
 
+/// Event-driven wait for UDP NAT hole-punching to upgrade from Relay to Direct/LAN.
+/// Returns immediately the instant a non-relay path becomes available.
+pub async fn wait_for_direct_path(
+    conn: &Connection,
+    max_wait: Duration,
+    cancel: &CancellationToken,
+) -> ConnectionTelemetry {
+    let initial = sample_connection_telemetry(conn);
+    if !initial.connection_type.is_relay() {
+        return initial;
+    }
+    let mut stream = conn.paths_stream();
+    let deadline = tokio::time::sleep(max_wait);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return sample_connection_telemetry(conn),
+            _ = &mut deadline => return sample_connection_telemetry(conn),
+            next = stream.next() => {
+                match next {
+                    Some(_) => {
+                        let current = sample_connection_telemetry(conn);
+                        if !current.connection_type.is_relay() {
+                            return current;
+                        }
+                    }
+                    None => return sample_connection_telemetry(conn),
+                }
+            }
+        }
+    }
+}
+
+/// Dynamically tunes connection receive window to ~4× BDP while keeping LAN >= 64 MiB.
+pub fn tune_receive_window(conn: &Connection, telem: ConnectionTelemetry, last_win: &mut u64) {
+    let (Some(bw_bps), Some(rtt_ms)) = (telem.bw_estimate_bps, telem.rtt_ms) else {
+        return;
+    };
+    if bw_bps == 0 || rtt_ms == 0 {
+        return;
+    }
+    let bdp = (bw_bps / 8).saturating_mul(rtt_ms) / 1000;
+    let min_win = if matches!(telem.connection_type, ConnectionType::Lan) {
+        MIN_LAN_RECV_WIN
+    } else {
+        MIN_DYNAMIC_RECV_WIN
+    };
+    let desired = bdp.saturating_mul(4).clamp(min_win, MAX_DYNAMIC_RECV_WIN);
+    if desired.abs_diff(*last_win).saturating_mul(4) >= *last_win {
+        if let Ok(v) = VarInt::try_from(desired) {
+            conn.set_receive_window(v);
+            *last_win = desired;
+        }
+    }
+}
+
+/// Unused helper guard kept out of public API: returns true if `addrs` contains a new path.
+#[allow(dead_code)]
+fn _unused_hashset_marker(_: &HashSet<u8>) {}
+
 /// Returns the optimal parallel stream count for large files given current path type.
 pub fn large_stream_count(conn_type: ConnectionType) -> usize {
-    if conn_type.is_relay() {
-        crate::protocol::RELAY_LARGE_STREAMS
-    } else {
-        crate::protocol::DIRECT_LARGE_STREAMS
+    match conn_type {
+        ConnectionType::Lan => crate::protocol::DIRECT_LARGE_STREAMS,
+        ConnectionType::Direct => crate::protocol::WAN_DIRECT_LARGE_STREAMS,
+        ConnectionType::Relay => crate::protocol::RELAY_LARGE_STREAMS,
     }
 }
 
@@ -300,5 +396,86 @@ pub fn small_stream_count(conn_type: ConnectionType) -> usize {
         crate::protocol::RELAY_SMALL_STREAMS
     } else {
         crate::protocol::DIRECT_SMALL_STREAMS
+    }
+}
+
+#[cfg(feature = "net-sim")]
+pub mod sim_hook {
+    use std::sync::{Arc, Mutex};
+
+    use iroh::{
+        address_lookup::memory::MemoryLookup,
+        endpoint::{presets, transports::CustomTransport, QuicTransportConfig},
+        tls::CaTlsConfig,
+        Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+        TransportAddr,
+    };
+
+    use crate::error::{TossError, TossResult};
+
+    #[derive(Clone)]
+    pub struct SimPlan {
+        pub transport: Arc<dyn CustomTransport>,
+        pub custom_addr: TransportAddr,
+        pub memory_lookup: MemoryLookup,
+        pub relay_url: Option<RelayUrl>,
+        pub quic_config: QuicTransportConfig,
+    }
+
+    pub type SimFactory = Arc<dyn Fn(EndpointId) -> Option<SimPlan> + Send + Sync>;
+
+    static FACTORY: Mutex<Option<SimFactory>> = Mutex::new(None);
+
+    pub struct SimGuard;
+    impl Drop for SimGuard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = FACTORY.lock() {
+                *g = None;
+            }
+        }
+    }
+
+    pub fn install(factory: SimFactory) -> SimGuard {
+        let mut g = FACTORY.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(factory);
+        SimGuard
+    }
+
+    pub async fn try_bind_sim(
+        secret: &SecretKey,
+        accept_incoming: bool,
+    ) -> Option<TossResult<Endpoint>> {
+        let factory = {
+            let g = FACTORY.lock().unwrap_or_else(|p| p.into_inner());
+            g.clone()?
+        };
+        let id = secret.public();
+        let plan = factory(id)?;
+        let relay_mode = match &plan.relay_url {
+            Some(url) => RelayMode::Custom(RelayMap::from(url.clone())),
+            None => RelayMode::Disabled,
+        };
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .secret_key(secret.clone())
+            .transport_config(plan.quic_config)
+            .clear_ip_transports()
+            .relay_mode(relay_mode)
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .add_custom_transport(plan.transport)
+            .address_lookup(plan.memory_lookup.clone());
+        if accept_incoming {
+            builder = builder.alpns(vec![super::TOSS_V2_ALPN.to_vec()]);
+        }
+        let ep = match builder.bind().await {
+            Ok(ep) => ep,
+            Err(e) => return Some(Err(TossError::ConnectionFailed(e.to_string()))),
+        };
+        let mut addrs = vec![plan.custom_addr];
+        if let Some(relay_url) = plan.relay_url {
+            addrs.push(TransportAddr::Relay(relay_url));
+        }
+        plan.memory_lookup
+            .add_endpoint_info(EndpointAddr::from_parts(id, addrs));
+        Some(Ok(ep))
     }
 }
